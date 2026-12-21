@@ -60,6 +60,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `index.workers` (default 8, `1`-`16`) sets how many index walks run at once: the queue claims a row under a ten-minute lease, so several workers drain it without walking one entity twice, and the pool overlaps the provider calls a walk waits on - a MusicBrainz request, a cover download, a TheAudioDB lookup - instead of paying them one after another. `index.progress` is published at most once a second whatever the pool size, and an `index progressed` line reports the rate about once a minute.
 - An album's walk answers the tracks it lists: a catalog or metadata release carries its tracklist with recordings, ISRCs and credits, so the album stores each track's own answer and the track rows only queue the artists they credit. A library scan queues an album ahead of its tracks for that reason, and a track whose album is already queued is not asked for separately. On a library of a few thousand albums this removes one provider request per track.
 
+- Hearthsound is packaged: a `.deb` and an `.rpm` install the `hearthsound` binary with a systemd unit, a service account and a default `/etc/hearthsound/hearthsound.toml`, and `packaging/compose.yml` runs the server beside slskd as a container stack.
+
 ### Changed
 
 - The `hearthsound` binary uses mimalloc as its global allocator: release builds link musl, whose allocator is slow, and mimalloc is faster and kinder to the process's memory map.

@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
+description = "Self-hostable music server that plays any song on demand"
 
 [[bin]]
 name = "hearthsound"
@@ -42,3 +43,33 @@ hearthsound-test-support = { path = "../test-support" }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 zip.workspace = true
+
+[package.metadata.deb]
+maintainer = "Brendan Szymanski <hello@bscubed.dev>"
+copyright = "2026, Hearthsound contributors"
+license-file = ["../../LICENSE", "0"]
+extended-description = "Hearthsound is a self-hostable music server written in Rust. It serves your own music library and is designed to play any song on demand: when you search for a song that is not on the server yet, Hearthsound fetches it through a plugin you choose, then plays it and keeps it. Search, metadata, artwork, downloading, scrobbling and other integrations are all plugins, so you decide which outside services your server talks to. Hearthsound speaks the Subsonic and OpenSubsonic APIs, so existing Subsonic clients can connect to it, and includes a first-party web client."
+section = "sound"
+priority = "optional"
+depends = "ffmpeg, systemd | systemd-standalone-sysusers"
+assets = [
+    ["target/release/hearthsound", "usr/bin/", "755"],
+    ["../../packaging/hearthsound.toml", "etc/hearthsound/hearthsound.toml", "640"],
+    ["../../README.md", "usr/share/doc/hearthsound/README.md", "644"],
+]
+conf-files = ["/etc/hearthsound/hearthsound.toml"]
+maintainer-scripts = "../../packaging/debian/"
+systemd-units = { unit-name = "hearthsound", unit-scripts = "../../packaging/", enable = false, start = false }
+
+[package.metadata.generate-rpm]
+assets = [
+    { source = "target/release/hearthsound", dest = "/usr/bin/hearthsound", mode = "755" },
+    { source = "../../packaging/hearthsound.service", dest = "/usr/lib/systemd/system/hearthsound.service", mode = "644" },
+    { source = "../../packaging/hearthsound.toml", dest = "/etc/hearthsound/hearthsound.toml", mode = "640", config = "noreplace" },
+    { source = "../../packaging/hearthsound.sysusers", dest = "/usr/lib/sysusers.d/hearthsound.conf", mode = "644" },
+]
+post_install_script = "systemd-sysusers hearthsound.conf && chgrp hearthsound /etc/hearthsound/hearthsound.toml"
+
+[package.metadata.generate-rpm.requires]
+"/usr/bin/ffmpeg" = "*"
+"/usr/bin/ffprobe" = "*"

@@ -1,0 +1,12 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+    configure)
+        systemd-sysusers hearthsound.conf
+        chgrp hearthsound /etc/hearthsound/hearthsound.toml
+        chmod 0640 /etc/hearthsound/hearthsound.toml
+        ;;
+esac
+
+#DEBHELPER#

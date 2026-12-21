@@ -1,0 +1,18 @@
+[Unit]
+Description=Hearthsound music server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=hearthsound
+Group=hearthsound
+ExecStart=/usr/bin/hearthsound serve --config /etc/hearthsound/hearthsound.toml
+Restart=on-failure
+NoNewPrivileges=true
+ProtectSystem=strict
+# Add a scanned folder here when an account saves music into it.
+ReadWritePaths=/var/lib/hearthsound /etc/hearthsound
+StateDirectory=hearthsound
+
+[Install]
+WantedBy=multi-user.target
