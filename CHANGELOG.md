@@ -333,6 +333,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The artist page lists the whole discography the server stored instead of the
   first twelve by year, and a library album of any type is listed beside the
   albums, EPs and singles rather than filtered out by its type.
+- The container image points its data and storage paths at its two volumes:
+  `HEARTHSOUND__PATHS__DATA=/data` and `HEARTHSOUND__PATHS__STORAGE=/storage`
+  are baked into the environment, so a bare `docker run` with those volumes
+  mounted persists to them. An operator moves the paths with `-e` flags rather
+  than a mounted config file, because the environment outranks the file.
 
 ### Removed
 

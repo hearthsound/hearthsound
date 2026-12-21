@@ -4,11 +4,15 @@
 # client and the mandatory first-party plugins compiled into it, and the media
 # tools it shells out to, running as a non-root user.
 #
-# Bootstrap keys are not baked in. Point the image at the container paths with
-# environment variables (`HEARTHSOUND__PATHS__DATA=/data`,
-# `HEARTHSOUND__PATHS__STORAGE=/storage`) or with a mounted config file; the
-# declared volumes below are where those keys should point. `dev/compose.yml`
-# shows the development form of both.
+# The image points its data and storage paths at the two volumes it declares:
+# `HEARTHSOUND__PATHS__DATA=/data` and `HEARTHSOUND__PATHS__STORAGE=/storage`
+# are baked into the environment, so a bare `docker run` with those volumes
+# mounted persists everything they hold, and the database defaults to
+# `/data/hearthsound.db` under the data path. Because the environment outranks
+# the config file, an operator moves the paths with
+# `-e HEARTHSOUND__PATHS__DATA=...` (and the same for storage), not with
+# `[paths]` in a mounted config file, which the baked values override.
+# `dev/compose.yml` shows the development form.
 
 # The builder matches the toolchain pinned in `rust-toolchain.toml`. Queries are
 # checked against the committed sqlx offline data, so no database is needed.
@@ -54,6 +58,9 @@ RUN apt-get update \
 # The service account, uid/gid 1000, matching the released packages.
 RUN groupadd --gid 1000 hearthsound \
     && useradd --uid 1000 --gid 1000 --home-dir /home/hearthsound --create-home --shell /usr/sbin/nologin hearthsound
+
+# The two paths the server manages, at the volumes this image declares.
+ENV HEARTHSOUND__PATHS__DATA=/data HEARTHSOUND__PATHS__STORAGE=/storage
 
 COPY --from=builder /build/target/release/hearthsound /usr/local/bin/hearthsound
 
