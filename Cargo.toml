@@ -58,6 +58,8 @@ form_urlencoded = "1.2.2"
 md-5 = "0.11.0"
 # The content type of a web client file, from its extension.
 mime_guess = "2.0.5"
+# The global allocator of the `hearthsound` binary (musl's allocator is slow).
+mimalloc = { version = "0.1.52", default-features = false }
 # Plugin index signatures: the verifying half in the plugin host, the signing
 # half in its tests.
 minisign = "0.10.0"

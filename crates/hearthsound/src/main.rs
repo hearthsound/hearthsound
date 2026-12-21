@@ -27,6 +27,12 @@ use hearthsound_config::bootstrap::{BootstrapConfig, process_env};
 
 use crate::cli::{Cli, Command};
 
+/// The global allocator of the binary: the release binaries link musl, whose
+/// allocator is slow, and mimalloc is both faster and kinder to the process's
+/// memory map.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();

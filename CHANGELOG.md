@@ -62,6 +62,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The `hearthsound` binary uses mimalloc as its global allocator: release builds link musl, whose allocator is slow, and mimalloc is faster and kinder to the process's memory map.
 - A page read never waits for the indexer: a view and a cover answer with what is stored, queue the walk at the front of the queue, and are re-read when `entity.updated` lands. `index.view_timeout_ms` is gone with the inline walk it bounded, and an image request no longer walks a provider on the request path.
 - A page read costs no provider request while the indexer runs: the reader pool is eight connections, the writer commits with `synchronous = NORMAL` (WAL keeps a commit consistent; a power loss can lose the last few), and a walk writes its discography, its top-tracks resolution and its album tracklist in one transaction each instead of one autocommit per statement.
 - An artwork walk stops at the first instance that names an image: the layer order is the preference order, so asking the instances behind it spent their rate-limit budget on a fallback no page would draw.
