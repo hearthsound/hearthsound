@@ -30,6 +30,7 @@
 
 use std::sync::Arc;
 
+use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -83,7 +84,18 @@ pub fn router(services: &Arc<Services>) -> Router {
         .with_state(Arc::clone(services))
         .merge(subsonic)
         .merge(native)
-        .layer(TraceLayer::new_for_http());
+        // The request span records the method and the path only: the query
+        // carries Subsonic credentials (`p`, `apiKey`, `t`, `s`) and the SSE
+        // ticket, which must never reach the logs.
+        .layer(
+            TraceLayer::new_for_http().make_span_with(|request: &Request<Body>| {
+                tracing::debug_span!(
+                    "request",
+                    method = %request.method(),
+                    path = %request.uri().path()
+                )
+            }),
+        );
     match services.cors() {
         Some(cors) => app.layer(cors.clone()),
         None => app,

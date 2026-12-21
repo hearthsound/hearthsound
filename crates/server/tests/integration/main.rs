@@ -12,6 +12,7 @@ mod discovery_sync;
 mod events;
 mod health;
 mod images;
+mod log_redaction;
 mod me_providers;
 mod multi_user;
 mod native;

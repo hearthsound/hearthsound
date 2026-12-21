@@ -410,6 +410,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pre-baseline check reads the name of the first migration only, so a migration
   added after v0.1.7 no longer makes the server refuse the database it just
   migrated on the next start.
+- The request log no longer carries the query string: the request span records
+  the method and the path only, so the credentials `/rest` takes from its query
+  (`p`, `apiKey`, `t`, `s`) and the SSE ticket stay out of the logs. A test
+  sends every credential shape and holds the server to that.
 
 ## [0.1.6] - 2026-10-24
 
