@@ -267,17 +267,14 @@ pub fn read_only_options(path: &Path) -> SqliteConnectOptions {
         .read_only(true)
 }
 
-/// Reads the highest successfully applied migration version.
-///
-/// Returns zero when the migration bookkeeping table does not exist yet, which
-/// is the case for a brand new database file.
 /// Refuses a database that was migrated past the baseline by an older release.
 ///
 /// The baseline replaced every migration of the releases before v0.1.7, so a
 /// database stamped with one of those versions holds a different schema at
 /// version 1 and a completely different history above it. Neither can be
 /// migrated here: the only supported path is a fresh data directory, and the
-/// error says so.
+/// error says so. Every database of v0.1.7 and later starts from the `baseline`
+/// migration, so only the old first migration's name marks a database as legacy.
 ///
 /// # Parameters
 ///
@@ -285,9 +282,9 @@ pub fn read_only_options(path: &Path) -> SqliteConnectOptions {
 ///
 /// # Errors
 ///
-/// Returns [`DbError::LegacySchema`] for a bookkeeping table that records a
-/// version above 1, or version 1 under the old first migration's name, and
-/// [`DbError::Sqlx`] when the table cannot be read.
+/// Returns [`DbError::LegacySchema`] when the bookkeeping table records version
+/// 1 under the pre-v0.1.7 first migration's name `initial`, and [`DbError::Sqlx`]
+/// when the table cannot be read.
 async fn refuse_legacy_schema(pool: &SqlitePool) -> Result<(), DbError> {
     let has_table: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations'",
@@ -297,21 +294,15 @@ async fn refuse_legacy_schema(pool: &SqlitePool) -> Result<(), DbError> {
     if has_table == 0 {
         return Ok(());
     }
-    let recorded: Option<(i64, String)> = sqlx::query_as(
-        "SELECT MAX(version), COALESCE((SELECT description FROM _sqlx_migrations
-                                         WHERE version = (SELECT MAX(version) FROM _sqlx_migrations)),
-                                       '')
-         FROM _sqlx_migrations",
+    let description: Option<String> = sqlx::query_scalar(
+        "SELECT description FROM _sqlx_migrations WHERE version = 1",
     )
     .fetch_optional(pool)
     .await?;
-    match recorded {
-        Some((version, _description)) if version > 1 => Err(DbError::LegacySchema),
-        Some((version, description)) if version == 1 && description == "initial" => {
-            Err(DbError::LegacySchema)
-        }
-        _ => Ok(()),
+    if description.as_deref() == Some("initial") {
+        return Err(DbError::LegacySchema);
     }
+    Ok(())
 }
 
 async fn current_version(pool: &SqlitePool) -> Result<i64, DbError> {

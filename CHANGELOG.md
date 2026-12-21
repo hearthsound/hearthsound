@@ -406,6 +406,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A plugin instance that hits the live-process cap is refused before any file is
   created, and concurrent spawns can no longer pass the cap together.
 
+- A database created by v0.1.7 takes every later migration in place: the
+  pre-baseline check reads the name of the first migration only, so a migration
+  added after v0.1.7 no longer makes the server refuse the database it just
+  migrated on the next start.
+
 ## [0.1.6] - 2026-10-24
 
 ### Added
