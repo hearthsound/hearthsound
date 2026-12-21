@@ -41,11 +41,7 @@ use serde::{Deserialize, Serialize};
 use crate::manifest::{Permissions, SUPPORTED_APIS, SUPPORTED_APIS_LIST};
 
 /// The URL the official plugin index is served at.
-///
-/// The index is served from the project's pages until the plugins domain serves
-/// it. The production URL, `https://plugins.hearthsound.app/v1/index.json`,
-/// replaces this constant once that domain answers.
-pub const OFFICIAL_INDEX_URL: &str = "https://hearthsound.github.io/plugins/v1/index.json";
+pub const OFFICIAL_INDEX_URL: &str = "https://plugins.hearthsound.app/v1/index.json";
 
 /// The minisign public key the official plugin index is signed with.
 ///
