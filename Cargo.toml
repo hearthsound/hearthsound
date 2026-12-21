@@ -24,7 +24,7 @@ exclude = ["crates/test-support/fixtures"]
 [workspace.package]
 version = "0.1.6"
 edition = "2024"
-rust-version = "1.96"
+rust-version = "1.97"
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/hearthsound/hearthsound"
 publish = false
@@ -103,8 +103,8 @@ utoipa-axum = "0.3.0"
 uuid = { version = "1.28.0", features = ["v7"] }
 # Only the features the plugin host uses: the defaults add a WAT parser, a
 # compile cache with zstd, GC, threads, profiling and debugging support.
-wasmtime = { version = "49.0.4", default-features = false, features = ["anyhow", "async", "backtrace", "component-model", "cranelift", "parallel-compilation", "runtime", "std"] }
-wasmtime-wasi = { version = "49.0.4", default-features = false, features = ["p2"] }
+wasmtime = { version = "51.0.2", default-features = false, features = ["anyhow", "async", "backtrace", "component-model", "cranelift", "parallel-compilation", "runtime", "std"] }
+wasmtime-wasi = { version = "51.0.2", default-features = false, features = ["p2"] }
 wiremock = "0.6"
 zip = { version = "9.0.3", default-features = false, features = ["deflate"] }
 

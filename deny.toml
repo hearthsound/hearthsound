@@ -5,6 +5,11 @@ ignore = [
   # `paste` is unmaintained and has no successor release; it reaches the tree
   # only through `lofty`, the tag reader and writer. Revisit when lofty drops it.
   { id = "RUSTSEC-2024-0436", reason = "unmaintained proc-macro used only by lofty; no fixed release exists" },
+  # `chrono` is flagged unmaintained by the RustSec database; it is not a
+  # vulnerability and no fixed release exists. It reaches the tree through
+  # `croner`, the cron scheduler in hearthsound-jobs. Revisit when croner moves
+  # to a maintained time library.
+  { id = "RUSTSEC-2026-0543", reason = "unmaintained, not a vulnerability; transitive via croner, no fixed release exists" },
 ]
 
 [licenses]
