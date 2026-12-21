@@ -1,0 +1,182 @@
+# Post-announce job called by the generated release.yml (post-announce-jobs).
+#
+# Builds multi-architecture container images for the two Dockerfile stages - the
+# plain `runtime` image and the `runtime-ytdlp` variant that also carries yt-dlp
+# and Deno - and publishes them to GitHub Container Registry and Docker Hub.
+#
+# Each architecture is built natively (ubuntu-24.04 for amd64, ubuntu-24.04-arm
+# for arm64), so no QEMU emulation is involved. A single build pushes its image
+# to both registries by digest (push-by-digest with a canonical manifest, so the
+# digest is identical on both) and records that digest as a workflow artifact.
+# A merge job then assembles the per-variant multi-arch manifest list from the
+# two digests and applies the version tags - X.Y.Z, X.Y and latest, each with the
+# variant suffix - to both registries.
+#
+# Requires repository secrets DOCKERHUB_USERNAME and DOCKERHUB_TOKEN; GHCR uses
+# the workflow's GITHUB_TOKEN.
+#
+# Triggered two ways:
+#   * workflow_call - dist passes the plan manifest (unused here; the tag is read
+#     from github.ref_name, which is the release tag for a tag push).
+#   * workflow_dispatch - manual re-run; supply the release tag explicitly.
+
+name: Release Images
+
+on:
+  workflow_call:
+    inputs:
+      plan:
+        description: dist plan manifest JSON (unused)
+        required: false
+        type: string
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to build images for (for example v0.1.7)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    name: build (${{ matrix.variant.name }}, linux/${{ matrix.arch }})
+    runs-on: ${{ matrix.arch == 'amd64' && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+        # `name` keys the cache and digest artifacts (kept non-prefixing so the
+        # merge job's artifact pattern is unambiguous); `target` is the Dockerfile
+        # stage; `suffix` is appended to every published tag.
+        variant:
+          - name: runtime
+            target: runtime
+            suffix: ""
+          - name: ytdlp
+            target: runtime-ytdlp
+            suffix: "-ytdlp"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+          persist-credentials: false
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and push by digest
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: ${{ matrix.variant.target }}
+          platforms: linux/${{ matrix.arch }}
+          outputs: type=image,"name=ghcr.io/hearthsound/hearthsound,docker.io/hearthsound/hearthsound",push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=${{ matrix.variant.name }}-${{ matrix.arch }}
+          cache-to: type=gha,scope=${{ matrix.variant.name }}-${{ matrix.arch }},mode=max
+
+      - name: Export digest
+        run: |
+          mkdir -p "${RUNNER_TEMP}/digests"
+          digest="${{ steps.build.outputs.digest }}"
+          touch "${RUNNER_TEMP}/digests/${digest#sha256:}"
+
+      - name: Upload digest artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: digest-${{ matrix.variant.name }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    name: merge (${{ matrix.variant.name }})
+    needs: build
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        variant:
+          - name: runtime
+            suffix: ""
+          - name: ytdlp
+            suffix: "-ytdlp"
+    steps:
+      - name: Download digest artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: digest-${{ matrix.variant.name }}-*
+          path: ${{ runner.temp }}/digests
+          merge-multiple: true
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Create and push multi-arch manifest lists
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+          SUFFIX: ${{ matrix.variant.suffix }}
+          DIGEST_DIR: ${{ runner.temp }}/digests
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          MINOR="${VERSION%.*}"
+          GHCR="ghcr.io/hearthsound/hearthsound"
+          HUB="docker.io/hearthsound/hearthsound"
+          refs=()
+          for f in "${DIGEST_DIR}"/*; do
+            refs+=("${GHCR}@sha256:$(basename "$f")")
+          done
+          if [ "${#refs[@]}" -eq 0 ]; then
+            echo "no digests found" >&2
+            exit 1
+          fi
+          docker buildx imagetools create \
+            -t "${GHCR}:${VERSION}${SUFFIX}" \
+            -t "${GHCR}:${MINOR}${SUFFIX}" \
+            -t "${GHCR}:latest${SUFFIX}" \
+            -t "${HUB}:${VERSION}${SUFFIX}" \
+            -t "${HUB}:${MINOR}${SUFFIX}" \
+            -t "${HUB}:latest${SUFFIX}" \
+            "${refs[@]}"
+
+      - name: Inspect published manifest lists
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+          SUFFIX: ${{ matrix.variant.suffix }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          for ref in "ghcr.io/hearthsound/hearthsound:${VERSION}${SUFFIX}" "docker.io/hearthsound/hearthsound:${VERSION}${SUFFIX}"; do
+            docker buildx imagetools inspect "${ref}"
+          done

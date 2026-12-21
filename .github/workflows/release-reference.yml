@@ -1,0 +1,57 @@
+# Post-announce job called by the generated release.yml (post-announce-jobs).
+#
+# Generates the two reference documents the website serves straight from the
+# release (releases/latest/download/<file>): the runtime settings reference and
+# the native API OpenAPI document. The settings reference is generated fresh from
+# the settings registry; the OpenAPI document is the committed, CI-verified
+# crates/api-native/openapi.json.
+#
+# Triggered two ways:
+#   * workflow_call - dist passes the plan manifest (unused here; the tag is read
+#     from github.ref_name, which is the release tag for a tag push).
+#   * workflow_dispatch - manual re-run; supply the release tag explicitly.
+
+name: Release Reference
+
+on:
+  workflow_call:
+    inputs:
+      plan:
+        description: dist plan manifest JSON (unused)
+        required: false
+        type: string
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to document (for example v0.1.7)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  reference:
+    name: reference documents
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+          persist-credentials: false
+
+      - name: Install pinned toolchain
+        run: rustup toolchain install
+
+      - name: Generate settings reference
+        run: cargo xtask settings-doc --out settings-reference.md
+
+      - name: Stage OpenAPI document
+        run: cp crates/api-native/openapi.json openapi.json
+
+      - name: Upload reference documents
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: gh release upload "$TAG" settings-reference.md openapi.json --clobber

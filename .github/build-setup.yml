@@ -1,0 +1,6 @@
+- name: Install Rust target
+  run: rustup target add ${{ matrix.targets }}
+- name: Fetch embedded web client
+  run: cargo xtask fetch-web-client
+- name: Fetch bundled plugins
+  run: cargo xtask fetch-plugins

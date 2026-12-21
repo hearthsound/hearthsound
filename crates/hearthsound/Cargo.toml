@@ -44,6 +44,9 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 zip.workspace = true
 
+[package.metadata.dist]
+dist = true
+
 [package.metadata.deb]
 maintainer = "Brendan Szymanski <hello@bscubed.dev>"
 copyright = "2026, Hearthsound contributors"

@@ -1,0 +1,87 @@
+# Post-announce job called by the generated release.yml (post-announce-jobs).
+#
+# Packages the musl binaries that dist already built and attached to the GitHub
+# Release into .deb and .rpm. cargo-deb (--no-build) and cargo-generate-rpm both
+# locate the binary through the `target/release/` special asset prefix, which they
+# rewrite to the real `target/<triple>/release/` directory when `--target` is
+# passed, so neither tool compiles anything: the release archive is downloaded,
+# its binary is dropped into place, and both packages are produced on a single
+# x86_64 runner. No musl toolchain, no xtask fetches, no arm runner, and no
+# cross-compilation are needed because packaging never builds.
+#
+# Triggered two ways:
+#   * workflow_call - dist passes the plan manifest (unused here; the tag is read
+#     from github.ref_name, which is the release tag for a tag push).
+#   * workflow_dispatch - manual re-run; supply the release tag explicitly.
+
+name: Release Packages
+
+on:
+  workflow_call:
+    inputs:
+      plan:
+        description: dist plan manifest JSON (unused)
+        required: false
+        type: string
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to package (for example v0.1.7)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  packages:
+    name: packages (deb + rpm)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+          persist-credentials: false
+
+      - name: Install packaging tools
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deb,cargo-generate-rpm
+
+      - name: Download release archives
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          for TARGET in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
+            gh release download "$TAG" --pattern "hearthsound-${TARGET}.tar.xz"
+          done
+
+      - name: Build deb and rpm packages
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          for TARGET in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
+            ARCH="${TARGET%%-*}"
+            mkdir -p "extract-${TARGET}"
+            tar -xf "hearthsound-${TARGET}.tar.xz" -C "extract-${TARGET}"
+            BIN="$(find "extract-${TARGET}" -type f -name hearthsound | head -1)"
+            mkdir -p "target/${TARGET}/release"
+            cp "$BIN" "target/${TARGET}/release/hearthsound"
+            cargo deb -p hearthsound --target "$TARGET" --no-build --no-strip
+            cargo generate-rpm -p crates/hearthsound --target "$TARGET" --arch "$ARCH" --auto-req disabled
+          done
+
+      - name: Upload packages
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          gh release upload "$TAG" target/debian/*.deb target/*/generate-rpm/*.rpm --clobber
