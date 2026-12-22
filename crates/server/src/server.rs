@@ -294,8 +294,12 @@ impl Server {
     /// Returns the errors of [`Server::start`] and [`Server::shutdown`], which
     /// `hearthsound serve` turns into a non-zero exit.
     pub async fn run(services: Arc<Services>) -> Result<(), ServerError> {
+        // Registered before the listener opens: a signal that arrives while the
+        // server is starting is then queued for the graceful shutdown below,
+        // instead of meeting the default action and killing the process.
+        let signals = TerminationSignals::install();
         let server = Server::start(services).await?;
-        wait_for_signal().await;
+        signals.wait().await;
         tracing::info!("a termination signal arrived; shutting down");
         server.shutdown().await
     }
@@ -678,32 +682,79 @@ async fn watch_folders(services: Arc<Services>, shutdown: Shutdown) {
     watcher.stop();
 }
 
-/// Waits for `SIGINT` or `SIGTERM`.
+/// The termination signals `hearthsound serve` stops on.
 ///
-/// A signal handler that cannot be installed is logged rather than fatal: the
-/// server keeps serving, and the operator stops it some other way. On a platform
-/// without unix signals, only `SIGINT` is awaited.
-async fn wait_for_signal() {
+/// On unix, [`TerminationSignals::install`] registers the `SIGINT` and
+/// `SIGTERM` listeners at once, so a signal delivered before
+/// [`TerminationSignals::wait`] is first polled is queued rather than lost or
+/// fatal. A listener that cannot be installed is logged rather than fatal: the
+/// server keeps serving and waits on the other one, and the operator stops it
+/// some other way when neither could be installed. On a platform without unix
+/// signals, only `Ctrl-C` is awaited, from the first poll on.
+struct TerminationSignals {
+    /// The `SIGINT` listener, when it could be installed.
     #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
+    interrupt: Option<tokio::signal::unix::Signal>,
+    /// The `SIGTERM` listener, when it could be installed.
+    #[cfg(unix)]
+    terminate: Option<tokio::signal::unix::Signal>,
+}
 
-        let mut terminate = match signal(SignalKind::terminate()) {
-            Ok(stream) => stream,
-            Err(error) => {
-                tracing::error!(%error, "could not listen for SIGTERM; waiting only for SIGINT");
-                let _ = tokio::signal::ctrl_c().await;
-                return;
+impl TerminationSignals {
+    /// Registers the termination signal listeners.
+    ///
+    /// Must run inside the tokio runtime, which owns the signal driver.
+    fn install() -> Self {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+
+            let register = |kind: SignalKind, name: &'static str| match signal(kind) {
+                Ok(stream) => Some(stream),
+                Err(error) => {
+                    tracing::error!(%error, signal = name, "could not listen for the signal");
+                    None
+                }
+            };
+            Self {
+                interrupt: register(SignalKind::interrupt(), "SIGINT"),
+                terminate: register(SignalKind::terminate(), "SIGTERM"),
             }
-        };
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = terminate.recv() => {}
+        }
+        #[cfg(not(unix))]
+        {
+            Self {}
         }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
+
+    /// Waits until one of the termination signals arrives.
+    async fn wait(self) {
+        #[cfg(unix)]
+        {
+            let Self {
+                mut interrupt,
+                mut terminate,
+            } = self;
+            tokio::select! {
+                () = next_signal(&mut interrupt) => {}
+                () = next_signal(&mut terminate) => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    }
+}
+
+/// Waits for the next delivery of `signal`, or forever when it has no listener.
+#[cfg(unix)]
+async fn next_signal(signal: &mut Option<tokio::signal::unix::Signal>) {
+    match signal {
+        Some(stream) => {
+            stream.recv().await;
+        }
+        None => std::future::pending().await,
     }
 }
 
