@@ -10,6 +10,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
 use hearthsound_core::Layer;
 use hearthsound_plugin_host::{PluginRepository, PluginSource};
 use hearthsound_test_support::{ALBUM_CATALOG, SCROBBLE_FIXTURE, fixture_plugin};
@@ -72,6 +75,18 @@ async fn assign_scrobble(fixture: &Fixture, slugs: &[&str]) {
     fixture.services.registry().rebuild().await.unwrap();
 }
 
+/// Assigns the instances to the discovery layer and rebuilds the registry.
+async fn assign_discovery(fixture: &Fixture, slugs: &[&str]) {
+    let slugs: Vec<String> = slugs.iter().map(|slug| (*slug).to_owned()).collect();
+    fixture
+        .services
+        .instances()
+        .set_layer(Layer::Discovery, &slugs)
+        .await
+        .unwrap();
+    fixture.services.registry().rebuild().await.unwrap();
+}
+
 /// Sends one authenticated request.
 async fn send(
     fixture: &Fixture,
@@ -79,10 +94,21 @@ async fn send(
     path: &str,
     body: Option<Value>,
 ) -> reqwest::Response {
+    send_as(fixture, &fixture.api_key, method, path, body).await
+}
+
+/// Sends one request authenticated with the given API key.
+async fn send_as(
+    fixture: &Fixture,
+    key: &str,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<Value>,
+) -> reqwest::Response {
     let mut request = fixture
         .client
         .request(method, format!("{}{path}", fixture.base_url()))
-        .header(AUTHORIZATION, format!("Bearer {}", fixture.api_key));
+        .header(AUTHORIZATION, format!("Bearer {key}"));
     if let Some(body) = body {
         request = request
             .header(CONTENT_TYPE, "application/json")
@@ -639,4 +665,299 @@ async fn the_link_callback_without_a_session_answers_a_page() {
         "no problem document is shown to a browser: {body}"
     );
     fixture.stop().await;
+}
+
+/// Links the scrobble fixture as `listenbrainz` on both layers, returning the
+/// fixture's client response for the link.
+async fn link_discovery_scrobble(fixture: &Fixture, endpoint: &str) -> Value {
+    install_scrobble(fixture).await;
+    create_scrobble(fixture, "listenbrainz", endpoint, "config").await;
+    assign_scrobble(fixture, &["listenbrainz"]).await;
+    assign_discovery(fixture, &["listenbrainz"]).await;
+    let response = send(
+        fixture,
+        reqwest::Method::PUT,
+        "/api/v1/me/providers/listenbrainz/config",
+        Some(json!({"config": {"token": "good"}})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    json(response).await
+}
+
+/// An unlinked service has no playlist schedule; a linked one lists its default.
+#[tokio::test]
+async fn a_linked_service_lists_its_playlist_schedule() {
+    let endpoint = MockServer::start().await;
+    let fixture = Fixture::new().await;
+    install_scrobble(&fixture).await;
+    create_scrobble(&fixture, "listenbrainz", endpoint.uri().as_str(), "config").await;
+    assign_scrobble(&fixture, &["listenbrainz"]).await;
+    assign_discovery(&fixture, &["listenbrainz"]).await;
+
+    let unlinked = listed(&fixture, "listenbrainz").await;
+    assert!(
+        unlinked.get("playlistSchedule").is_none(),
+        "an unlinked service has no playlistSchedule: {unlinked}"
+    );
+
+    let response = send(
+        &fixture,
+        reqwest::Method::PUT,
+        "/api/v1/me/providers/listenbrainz/config",
+        Some(json!({"config": {"token": "good"}})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let link = json(response).await;
+    assert_eq!(
+        link["playlistSchedule"],
+        json!({
+            "frequency": "daily",
+            "time": "04:00",
+            "allowedFrequencies": ["hourly", "daily", "weekly", "monthly", "yearly"],
+            "timePrecision": "hour"
+        })
+    );
+    let listed = listed(&fixture, "listenbrainz").await;
+    assert_eq!(listed["playlistSchedule"], link["playlistSchedule"]);
+}
+
+/// A chosen frequency and time are stored and survive a reload.
+#[tokio::test]
+async fn a_playlist_schedule_choice_is_stored_and_listed() {
+    let endpoint = MockServer::start().await;
+    let fixture = Fixture::new().await;
+    link_discovery_scrobble(&fixture, endpoint.uri().as_str()).await;
+
+    let response = send(
+        &fixture,
+        reqwest::Method::PUT,
+        "/api/v1/me/providers/listenbrainz/playlist-schedule",
+        Some(json!({"frequency": "weekly", "time": "07:00"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let saved = json(response).await;
+    assert_eq!(saved["playlistSchedule"]["frequency"], "weekly");
+    assert_eq!(saved["playlistSchedule"]["time"], "07:00");
+
+    let instance = fixture
+        .services
+        .instances()
+        .get("listenbrainz")
+        .await
+        .unwrap();
+    use sqlx::Row;
+    let row = sqlx::query(
+        "SELECT chosen, hour, minute FROM playlist_schedules WHERE instance_id = ? AND user_id = ?",
+    )
+    .bind(instance.id.as_bytes().as_slice())
+    .bind(fixture.user_id.as_bytes().as_slice())
+    .fetch_one(fixture.services.database().readers())
+    .await
+    .unwrap();
+    let chosen: i64 = row.get("chosen");
+    let hour: i64 = row.get("hour");
+    let minute: i64 = row.get("minute");
+    assert_eq!(chosen, 1);
+    assert_eq!(hour, 7);
+    assert!(
+        (0..=59).contains(&minute),
+        "hour precision draws a random minute"
+    );
+
+    let listed = listed(&fixture, "listenbrainz").await;
+    assert_eq!(listed["playlistSchedule"]["frequency"], "weekly");
+    assert_eq!(listed["playlistSchedule"]["time"], "07:00");
+
+    let response = send(
+        &fixture,
+        reqwest::Method::PUT,
+        "/api/v1/me/providers/listenbrainz/playlist-schedule",
+        Some(json!({"frequency": "hourly"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let hourly = json(response).await;
+    assert_eq!(hourly["playlistSchedule"]["frequency"], "hourly");
+    assert!(
+        hourly["playlistSchedule"]
+            .as_object()
+            .unwrap()
+            .contains_key("time")
+    );
+    assert_eq!(hourly["playlistSchedule"]["time"], Value::Null);
+}
+
+/// A schedule choice the service cannot use is refused with a stable code.
+#[tokio::test]
+async fn an_unusable_playlist_schedule_choice_is_refused() {
+    let endpoint = MockServer::start().await;
+    let fixture = Fixture::new().await;
+    link_discovery_scrobble(&fixture, endpoint.uri().as_str()).await;
+
+    let cases = [
+        (
+            json!({"frequency": "daily", "time": "07:30"}),
+            "minute-not-allowed",
+        ),
+        (json!({"frequency": "daily"}), "time-required"),
+        (json!({"frequency": "daily", "time": "7am"}), "invalid-time"),
+    ];
+    for (body, code) in cases {
+        let response = send(
+            &fixture,
+            reqwest::Method::PUT,
+            "/api/v1/me/providers/listenbrainz/playlist-schedule",
+            Some(body),
+        )
+        .await;
+        assert_problem(response, StatusCode::UNPROCESSABLE_ENTITY, code).await;
+    }
+
+    let response = send(
+        &fixture,
+        reqwest::Method::PUT,
+        "/api/v1/me/providers/listenbrainz/playlist-schedule",
+        Some(json!({"frequency": "fortnightly"})),
+    )
+    .await;
+    assert_problem(response, StatusCode::BAD_REQUEST, "invalid-request").await;
+
+    let (_, outsider_key) = crate::multi_user::create_user(&fixture, "outsider", true).await;
+    let response = send_as(
+        &fixture,
+        &outsider_key,
+        reqwest::Method::PUT,
+        "/api/v1/me/providers/listenbrainz/playlist-schedule",
+        Some(json!({"frequency": "daily", "time": "07:00"})),
+    )
+    .await;
+    assert_problem(response, StatusCode::NOT_FOUND, "not-found").await;
+}
+
+/// Reads one entry out of an archive.
+fn read_entry(archive: &Path, name: &str) -> Vec<u8> {
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(archive).unwrap()).unwrap();
+    let mut buffer = Vec::new();
+    zip.by_name(name).unwrap().read_to_end(&mut buffer).unwrap();
+    buffer
+}
+
+/// Repacks the scrobble fixture after editing its manifest.
+fn repack_scrobble(dir: &Path, edit: impl FnOnce(&mut Value)) -> PathBuf {
+    let source = fixture_plugin(SCROBBLE_FIXTURE);
+    let mut manifest: Value =
+        serde_json::from_slice(&read_entry(&source, "manifest.json")).unwrap();
+    edit(&mut manifest);
+    let wasm = read_entry(&source, "plugin.wasm");
+    let target = dir.join("scrobble-repacked.hsplugin");
+    let file = std::fs::File::create(&target).unwrap();
+    let mut writer = zip::ZipWriter::new(file);
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    writer.start_file("manifest.json", options).unwrap();
+    writer
+        .write_all(&serde_json::to_vec(&manifest).unwrap())
+        .unwrap();
+    writer.start_file("plugin.wasm", options).unwrap();
+    writer.write_all(&wasm).unwrap();
+    writer.finish().unwrap();
+    target
+}
+
+/// Installs a repacked scrobble fixture on both layers and links it.
+async fn link_repacked_scrobble(fixture: &Fixture, archive: &Path, endpoint: &str) {
+    let registration = fixture
+        .services
+        .admin()
+        .install_archive(archive, None, PluginSource::Sideload, None)
+        .await
+        .unwrap();
+    fixture
+        .services
+        .instances()
+        .create(&hearthsound_plugin_host::InstanceSpec {
+            slug: "listenbrainz".to_owned(),
+            plugin_id: registration.id,
+            display_name: "ListenBrainz".to_owned(),
+            server_config: json!({ "endpoint": endpoint, "linkMethod": "config" }),
+            host_config: Value::Null,
+        })
+        .await
+        .unwrap();
+    assign_scrobble(fixture, &["listenbrainz"]).await;
+    assign_discovery(fixture, &["listenbrainz"]).await;
+    let response = send(
+        fixture,
+        reqwest::Method::PUT,
+        "/api/v1/me/providers/listenbrainz/config",
+        Some(json!({"config": {"token": "good"}})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+/// A frequency the plugin does not allow is refused.
+#[tokio::test]
+async fn a_plugin_that_does_not_allow_hourly_refuses_it() {
+    let endpoint = MockServer::start().await;
+    let fixture = Fixture::new().await;
+    let scratch = tempfile::tempdir().unwrap();
+    let archive = repack_scrobble(scratch.path(), |manifest| {
+        manifest["generatedPlaylists"] = json!({
+            "frequencies": ["daily", "weekly"],
+            "default": "daily",
+            "timePrecision": "hour"
+        });
+    });
+    link_repacked_scrobble(&fixture, &archive, endpoint.uri().as_str()).await;
+
+    let response = send(
+        &fixture,
+        reqwest::Method::PUT,
+        "/api/v1/me/providers/listenbrainz/playlist-schedule",
+        Some(json!({"frequency": "hourly"})),
+    )
+    .await;
+    assert_problem(
+        response,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "frequency-not-allowed",
+    )
+    .await;
+}
+
+/// A minute-precision plugin accepts an exact time.
+#[tokio::test]
+async fn a_minute_precision_plugin_accepts_an_exact_time() {
+    let endpoint = MockServer::start().await;
+    let fixture = Fixture::new().await;
+    let scratch = tempfile::tempdir().unwrap();
+    let archive = repack_scrobble(scratch.path(), |manifest| {
+        manifest["generatedPlaylists"] = json!({
+            "frequencies": ["daily", "weekly"],
+            "default": "daily",
+            "timePrecision": "minute"
+        });
+    });
+    link_repacked_scrobble(&fixture, &archive, endpoint.uri().as_str()).await;
+
+    let response = send(
+        &fixture,
+        reqwest::Method::PUT,
+        "/api/v1/me/providers/listenbrainz/playlist-schedule",
+        Some(json!({"frequency": "daily", "time": "07:30"})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let saved = json(response).await;
+    assert_eq!(saved["playlistSchedule"]["frequency"], "daily");
+    assert_eq!(saved["playlistSchedule"]["time"], "07:30");
+    assert_eq!(saved["playlistSchedule"]["timePrecision"], "minute");
+    assert_eq!(
+        saved["playlistSchedule"]["allowedFrequencies"],
+        json!(["daily", "weekly"])
+    );
 }

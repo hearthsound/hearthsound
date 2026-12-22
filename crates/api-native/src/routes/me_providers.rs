@@ -27,11 +27,13 @@ use axum::http::header::{self, HOST};
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Redirect, Response};
 use data_encoding::BASE64URL_NOPAD;
-use hearthsound_activity::{DISCOVERY_SYNC_JOB_KIND, DiscoverySyncPayload, OutboxCounters};
+use hearthsound_activity::{
+    DISCOVERY_SYNC_JOB_KIND, DiscoverySyncPayload, OutboxCounters, ScheduleError,
+};
 use hearthsound_core::ProviderError;
 use hearthsound_core::providers::{AccountLinkProvider, LinkMethod, UserContext};
 use hearthsound_jobs::NewJob;
-use hearthsound_plugin_host::manifest::ConfigSection;
+use hearthsound_plugin_host::manifest::{ConfigSection, PlaylistFrequency, TimePrecision};
 use hearthsound_plugin_host::{
     RegistryInstance, UserConfig, UserConfigError, merge_user_config, redact_user_config,
     validate_user_config,
@@ -126,6 +128,94 @@ pub struct UserConfigSchema {
     pub ui_schema: Value,
 }
 
+/// A frequency a listener may choose for generated-playlist refreshes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ScheduleFrequency {
+    /// Every hour.
+    Hourly,
+    /// Once a day.
+    Daily,
+    /// Once a week, on Monday.
+    Weekly,
+    /// Once a month, on the 1st.
+    Monthly,
+    /// Once a year, on January 1.
+    Yearly,
+}
+
+impl From<PlaylistFrequency> for ScheduleFrequency {
+    /// Converts a manifest frequency to its API spelling.
+    fn from(frequency: PlaylistFrequency) -> ScheduleFrequency {
+        match frequency {
+            PlaylistFrequency::Hourly => ScheduleFrequency::Hourly,
+            PlaylistFrequency::Daily => ScheduleFrequency::Daily,
+            PlaylistFrequency::Weekly => ScheduleFrequency::Weekly,
+            PlaylistFrequency::Monthly => ScheduleFrequency::Monthly,
+            PlaylistFrequency::Yearly => ScheduleFrequency::Yearly,
+        }
+    }
+}
+
+impl From<ScheduleFrequency> for PlaylistFrequency {
+    /// Converts an API frequency to the manifest type.
+    fn from(frequency: ScheduleFrequency) -> PlaylistFrequency {
+        match frequency {
+            ScheduleFrequency::Hourly => PlaylistFrequency::Hourly,
+            ScheduleFrequency::Daily => PlaylistFrequency::Daily,
+            ScheduleFrequency::Weekly => PlaylistFrequency::Weekly,
+            ScheduleFrequency::Monthly => PlaylistFrequency::Monthly,
+            ScheduleFrequency::Yearly => PlaylistFrequency::Yearly,
+        }
+    }
+}
+
+/// How precisely a listener picks a generated-playlist refresh time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ScheduleTimePrecision {
+    /// The listener picks an exact hour and minute.
+    Minute,
+    /// The listener picks only the hour; the server draws a random minute.
+    Hour,
+}
+
+impl From<TimePrecision> for ScheduleTimePrecision {
+    /// Converts a manifest precision to its API spelling.
+    fn from(precision: TimePrecision) -> ScheduleTimePrecision {
+        match precision {
+            TimePrecision::Minute => ScheduleTimePrecision::Minute,
+            TimePrecision::Hour => ScheduleTimePrecision::Hour,
+        }
+    }
+}
+
+/// One linked service's generated-playlist refresh schedule.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaylistScheduleView {
+    /// The chosen frequency.
+    pub frequency: ScheduleFrequency,
+    /// The server-local time as `HH:MM`, or `null` for hourly. For an
+    /// hour-precision service the minute is `00`.
+    pub time: Option<String>,
+    /// The frequencies the plugin allows, in canonical order.
+    pub allowed_frequencies: Vec<ScheduleFrequency>,
+    /// How precisely a listener picks the time.
+    pub time_precision: ScheduleTimePrecision,
+}
+
+/// A listener's choice for a service's playlist refresh schedule.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PlaylistScheduleUpdate {
+    /// The chosen frequency.
+    pub frequency: ScheduleFrequency,
+    /// The server-local `HH:MM` time; ignored for hourly.
+    #[serde(default)]
+    pub time: Option<String>,
+}
+
 /// One service a listener may link.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -164,6 +254,10 @@ pub struct ProviderLink {
     /// The most recent delivery failure.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    /// The generated-playlist refresh schedule; present only on a linked
+    /// service whose plugin declares generated playlists.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub playlist_schedule: Option<PlaylistScheduleView>,
 }
 
 /// The services a listener may link.
@@ -230,7 +324,9 @@ pub async fn list_provider_links(
                 .map_err(|error| problem::internal("reading scrobble outbox counters", &error))?,
             None => OutboxCounters::default(),
         };
-        providers.push(provider_link(&instance, method, link, counters));
+        let linked = link.is_some();
+        let schedule = schedule_view(&state, &instance, user, linked).await?;
+        providers.push(provider_link(&instance, method, link, counters, schedule));
     }
     Ok(Json(ProviderLinks { providers }))
 }
@@ -324,9 +420,82 @@ pub async fn put_provider_config(
         None => OutboxCounters::default(),
     };
     if instance.discovery().is_some() {
-        enqueue_discovery_sync(&state, authed.user_id()).await;
+        enqueue_discovery_sync(&state, authed.user_id(), instance.id()).await;
     }
-    Ok(Json(provider_link(&instance, method, Some(link), counters)))
+    let schedule = schedule_view(&state, &instance, authed.user_id(), true).await?;
+    Ok(Json(provider_link(
+        &instance,
+        method,
+        Some(link),
+        counters,
+        schedule,
+    )))
+}
+
+/// Sets the caller's generated-playlist refresh schedule for a linked service.
+///
+/// The frequency must be one the service's plugin allows; a non-hourly
+/// frequency needs a valid server-local `HH:MM` time, whose minute must be
+/// `00` for an hour-precision service (the server draws a random minute). An
+/// hourly schedule ignores `time`. The listing's `playlistSchedule` reflects
+/// the saved choice.
+///
+/// # Errors
+///
+/// Answers `not-found` for an unknown or non-linkable slug or a caller that has
+/// not linked the service (or a service whose plugin declares no generated
+/// playlists), and `frequency-not-allowed`, `time-required`, `invalid-time` or
+/// `minute-not-allowed` when the choice cannot be used. Answers `internal` when
+/// the schedule cannot be saved.
+#[utoipa::path(
+    put,
+    path = "/api/v1/me/providers/{slug}/playlist-schedule",
+    tag = "me",
+    params(("slug" = String, Path, description = "The provider instance slug")),
+    request_body = PlaylistScheduleUpdate,
+    responses(
+        (status = 200, description = "The stored link with its playlist schedule", body = ProviderLink),
+        (status = 404, description = "No such service, no playlist schedule, or not linked", body = Problem, content_type = "application/problem+json"),
+        (status = 422, description = "The frequency or time cannot be used", body = Problem, content_type = "application/problem+json"),
+    ),
+    security(("bearer" = []), ("session" = []))
+)]
+pub async fn put_playlist_schedule(
+    authed: Authed,
+    State(state): State<NativeState>,
+    Path(slug): Path<String>,
+    JsonBody(body): JsonBody<PlaylistScheduleUpdate>,
+) -> Result<Json<ProviderLink>, Problem> {
+    let instance = linkable(&state, &slug)?;
+    let method = link_method(&instance).await?;
+    state
+        .services()
+        .playlist_schedules
+        .choose(
+            &instance,
+            authed.user_id(),
+            body.frequency.into(),
+            body.time.as_deref(),
+            hearthsound_activity::now_millis(),
+        )
+        .await
+        .map_err(schedule_problem)?;
+    let link = state
+        .user_configs()
+        .get(instance.id(), authed.user_id())
+        .await
+        .map_err(link_storage_problem)?;
+    let counters = match state.services().activity.scrobble_outbox() {
+        Some(outbox) => outbox
+            .counters(authed.user_id(), instance.id())
+            .await
+            .map_err(|error| problem::internal("reading scrobble outbox counters", &error))?,
+        None => OutboxCounters::default(),
+    };
+    let schedule = schedule_view(&state, &instance, authed.user_id(), link.is_some()).await?;
+    Ok(Json(provider_link(
+        &instance, method, link, counters, schedule,
+    )))
 }
 
 /// Starts a browser link and answers the URL to open.
@@ -508,7 +677,7 @@ async fn finish_link(
                 "linked a service through the browser"
             );
             if instance.discovery().is_some() {
-                enqueue_discovery_sync(state, issued_to).await;
+                enqueue_discovery_sync(state, issued_to, instance.id()).await;
             }
             Redirect::to(&format!("{ACCOUNT_SERVICES_PATH}?linked={slug}"))
         }
@@ -569,7 +738,7 @@ pub async fn delete_provider_link(
 /// Enqueues a discovery sync for a listener who just linked an instance.
 ///
 /// The sync reads the playlists the newly linked service generated for the
-/// listener, so they appear without waiting for the daily schedule. A failure
+/// listener, so they appear without waiting for the link's schedule. A failure
 /// to enqueue is logged rather than reported: the link itself is stored, and
 /// the schedule would catch up regardless.
 ///
@@ -577,9 +746,11 @@ pub async fn delete_provider_link(
 ///
 /// - `state`: the native state, whose job queue the sync is enqueued on.
 /// - `user`: the listener whose link was just stored.
-async fn enqueue_discovery_sync(state: &NativeState, user: Uuid) {
+/// - `instance_id`: the discovery instance that was just linked.
+async fn enqueue_discovery_sync(state: &NativeState, user: Uuid, instance_id: Uuid) {
     let payload = DiscoverySyncPayload {
-        user_id: Some(user),
+        user_id: user,
+        instance_id,
     };
     let job = match NewJob::new(DISCOVERY_SYNC_JOB_KIND).payload(&payload) {
         Ok(job) => job,
@@ -653,11 +824,14 @@ async fn link_method(instance: &RegistryInstance) -> Result<LinkMethod, Problem>
 /// - `instance`: the instance.
 /// - `method`: how it links accounts.
 /// - `link`: the caller's link, when there is one.
+/// - `counters`: the caller's scrobble outbox counters.
+/// - `schedule`: the caller's playlist schedule view, when the service has one.
 fn provider_link(
     instance: &RegistryInstance,
     method: LinkMethod,
     link: Option<UserConfig>,
     counters: OutboxCounters,
+    schedule: Option<PlaylistScheduleView>,
 ) -> ProviderLink {
     let mut layers = Vec::new();
     if instance.scrobble().is_some() {
@@ -695,6 +869,76 @@ fn provider_link(
         pending_scrobbles: counters.pending,
         failed_scrobbles: counters.failed,
         last_error: counters.last_error,
+        playlist_schedule: schedule,
+    }
+}
+
+/// Builds the playlist schedule view of one service for one listener.
+///
+/// # Parameters
+///
+/// - `state`: the native state.
+/// - `instance`: the service instance.
+/// - `user`: the listener.
+/// - `linked`: whether the listener has linked the service.
+///
+/// # Returns
+///
+/// `None` when the caller has not linked the service or the service's plugin
+/// declares no generated playlists; otherwise the effective schedule and its
+/// allowed choices.
+///
+/// # Errors
+///
+/// Answers `internal` when the stored schedule cannot be read.
+async fn schedule_view(
+    state: &NativeState,
+    instance: &RegistryInstance,
+    user: Uuid,
+    linked: bool,
+) -> Result<Option<PlaylistScheduleView>, Problem> {
+    if !linked {
+        return Ok(None);
+    }
+    let Some((schedule, policy)) = state
+        .services()
+        .playlist_schedules
+        .effective(instance, user)
+        .await
+        .map_err(|error| problem::internal("reading a playlist schedule", &error))?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(PlaylistScheduleView {
+        frequency: schedule.frequency.into(),
+        time: schedule.display_time(),
+        allowed_frequencies: policy
+            .frequencies
+            .into_iter()
+            .map(ScheduleFrequency::from)
+            .collect(),
+        time_precision: policy.time_precision.into(),
+    }))
+}
+
+/// Maps a refused playlist schedule choice to a problem response.
+///
+/// # Parameters
+///
+/// - `error`: why the choice was refused.
+///
+/// # Returns
+///
+/// The problem document and status for the refusal.
+fn schedule_problem(error: ScheduleError) -> Problem {
+    match error {
+        ScheduleError::NoSchedule => Problem::not_found("This service has no playlist schedule."),
+        ScheduleError::NotLinked => Problem::not_found("The caller has not linked this service."),
+        ScheduleError::FrequencyNotAllowed(_) => Problem::frequency_not_allowed(error.to_string()),
+        ScheduleError::TimeRequired => Problem::time_required(error.to_string()),
+        ScheduleError::InvalidTime => Problem::invalid_time(error.to_string()),
+        ScheduleError::MinuteNotAllowed => Problem::minute_not_allowed(error.to_string()),
+        ScheduleError::Activity(inner) => problem::internal("saving a playlist schedule", &inner),
     }
 }
 

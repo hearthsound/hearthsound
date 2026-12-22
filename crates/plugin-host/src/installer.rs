@@ -808,8 +808,10 @@ impl Drop for Download {
 /// # Errors
 ///
 /// Returns [`Unavailable::NoSuchVersion`] when the index publishes no such
-/// version and [`Unavailable::NoCompatibleVersion`] when the requested entry,
-/// or every entry, targets another API version.
+/// version, [`Unavailable::NoCompatibleVersion`] when the requested entry,
+/// or every entry, targets another API version, and
+/// [`Unavailable::RequiresNewerServer`] when the requested version targets a
+/// supported API but needs a newer Hearthsound.
 fn select<'entry>(
     entry: &'entry IndexPlugin,
     version: Option<&str>,
@@ -829,6 +831,11 @@ fn select<'entry>(
         })?;
     if !SUPPORTED_APIS.contains(&listed.api.as_str()) {
         return Err(incompatible(entry));
+    }
+    if !listed.hostable() {
+        return Err(Unavailable::RequiresNewerServer {
+            required: listed.min_server_version.clone().unwrap_or_default(),
+        });
     }
     Ok(listed)
 }
@@ -883,5 +890,37 @@ mod tests {
         assert!(error.contains("ftp"), "{error}");
         let error = checked_archive_url("not a url").unwrap_err();
         assert!(error.contains("not a URL"), "{error}");
+    }
+
+    #[test]
+    fn selecting_an_explicit_version_that_needs_a_newer_server_is_refused() {
+        let version = IndexVersion {
+            version: "0.3.0".to_owned(),
+            api: "hearthsound:plugin@0.5.0".to_owned(),
+            min_server_version: Some("99.0.0".to_owned()),
+            url: "https://example.com/plugin.hsplugin".to_owned(),
+            sha256: "0".repeat(64),
+            size: 1,
+            published_at: "2026-01-01T00:00:00Z".to_owned(),
+            changelog: String::new(),
+            permissions: crate::manifest::Permissions::default(),
+        };
+        let entry = IndexPlugin {
+            id: "com.example.hello".to_owned(),
+            name: "Hello".to_owned(),
+            description: "An example plugin.".to_owned(),
+            provides: vec!["catalog".to_owned()],
+            homepage: "https://example.com/hello".to_owned(),
+            license: "MIT".to_owned(),
+            official: true,
+            versions: vec![version],
+        };
+        let error = select(&entry, Some("0.3.0")).unwrap_err();
+        assert_eq!(
+            error,
+            Unavailable::RequiresNewerServer {
+                required: "99.0.0".to_owned(),
+            }
+        );
     }
 }

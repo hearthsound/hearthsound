@@ -14,6 +14,10 @@
     "scrobble",
     "discovery"
   ],
+  "generatedPlaylists": {
+    "default": "daily",
+    "timePrecision": "hour"
+  },
   "permissions": {
     "http": {
       "hosts": [

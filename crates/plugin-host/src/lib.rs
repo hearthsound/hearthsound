@@ -76,7 +76,7 @@ pub use instances::{
 };
 pub use kv::KvStore;
 pub use log::{GuestOutput, LogSink};
-pub use manifest::{Manifest, ManifestError};
+pub use manifest::{Manifest, ManifestError, SERVER_VERSION, server_version};
 pub use protected::ProtectedPlugins;
 pub use registry::{
     FetchError, FetchedImage, HealthOutcome, ProviderRegistry, RegistryInstance, RegistryReport,

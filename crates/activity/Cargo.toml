@@ -26,8 +26,10 @@ time.workspace = true
 tokio = { workspace = true, features = ["macros", "sync", "time"] }
 tracing.workspace = true
 uuid.workspace = true
+rand.workspace = true
 
 [dev-dependencies]
+chrono.workspace = true
 hearthsound-config = { path = "../config" }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

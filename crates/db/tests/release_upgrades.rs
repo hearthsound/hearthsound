@@ -98,14 +98,24 @@ async fn a_release_database_takes_a_later_migration() {
     // migration set.
     let probe_dir = tempfile::tempdir().unwrap();
     let shipped = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+    let mut latest = 0_i64;
     for entry in std::fs::read_dir(shipped).unwrap() {
         let path = entry.unwrap().path();
         if path.extension().is_some_and(|ext| ext == "sql") {
-            std::fs::copy(&path, probe_dir.path().join(path.file_name().unwrap())).unwrap();
+            let file_name = path.file_name().unwrap();
+            if let Some(prefix) = file_name.to_str().and_then(|name| name.split('_').next())
+                && let Ok(version) = prefix.parse::<i64>()
+            {
+                latest = latest.max(version);
+            }
+            std::fs::copy(&path, probe_dir.path().join(file_name)).unwrap();
         }
     }
+    let probe_version = latest + 1;
     std::fs::write(
-        probe_dir.path().join("0002_probe.sql"),
+        probe_dir
+            .path()
+            .join(format!("{probe_version:04}_probe.sql")),
         "CREATE TABLE release_probe (id INTEGER PRIMARY KEY);\n",
     )
     .unwrap();
@@ -117,8 +127,8 @@ async fn a_release_database_takes_a_later_migration() {
         .migrate(&migrator, &dir.path().join("backups"))
         .await
         .unwrap();
-    assert_eq!(outcome.to, 2, "{}", dump.display());
-    assert_eq!(database.migration_version().await.unwrap(), 2);
+    assert_eq!(outcome.to, probe_version, "{}", dump.display());
+    assert_eq!(database.migration_version().await.unwrap(), probe_version);
 
     // A second pass over the migrated database must not mistake the new
     // version for a legacy schema: every release migrates at startup.
@@ -126,7 +136,7 @@ async fn a_release_database_takes_a_later_migration() {
         .migrate(&migrator, &dir.path().join("backups"))
         .await
         .unwrap();
-    assert_eq!(again.from, 2);
-    assert_eq!(again.to, 2);
+    assert_eq!(again.from, probe_version);
+    assert_eq!(again.to, probe_version);
     database.close().await;
 }

@@ -58,5 +58,5 @@ pub use error::JobsError;
 pub use kind::JobKind;
 pub use queue::{FailureOutcome, Job, JobQueue, JobState, NewJob, QueueOptions, RetryPolicy};
 pub use runner::{JobError, JobHandler, JobRunner, JobRunnerOptions};
-pub use scheduler::{Schedule, ScheduleSpec, Scheduler, SchedulerOptions};
+pub use scheduler::{Schedule, ScheduleSpec, Scheduler, SchedulerOptions, next_cron_run};
 pub use shutdown::Shutdown;

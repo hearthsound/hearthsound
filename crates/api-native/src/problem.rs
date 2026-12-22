@@ -28,6 +28,10 @@
 //! | `invalid-plugin` | 422 | the archive is not a plugin this server can host |
 //! | `invalid-provider` | 422 | the provider instance cannot be configured this way |
 //! | `invalid-config` | 422 | a listener's configuration does not match the plugin's user schema |
+//! | `frequency-not-allowed` | 422 | the plugin does not allow this playlist refresh frequency |
+//! | `time-required` | 422 | a non-hourly playlist refresh needs a time |
+//! | `invalid-time` | 422 | the playlist refresh time is not a valid `HH:MM` |
+//! | `minute-not-allowed` | 422 | an hour-precision plugin takes only whole hours |
 //! | `wrong-link-method` | 409 | the account is linked by the other method |
 //! | `link-failed` | 422, 502 | the service refused to link the account |
 //! | `invalid-layer` | 422 | the layer cannot take these instances |
@@ -335,6 +339,46 @@ impl Problem {
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid-config",
             "Configuration rejected",
+            detail,
+        )
+    }
+
+    /// The plugin does not allow the chosen playlist refresh frequency.
+    pub fn frequency_not_allowed(detail: impl Into<String>) -> Problem {
+        Problem::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "frequency-not-allowed",
+            "Frequency not allowed",
+            detail,
+        )
+    }
+
+    /// A non-hourly playlist refresh was chosen without a time.
+    pub fn time_required(detail: impl Into<String>) -> Problem {
+        Problem::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "time-required",
+            "Time required",
+            detail,
+        )
+    }
+
+    /// The playlist refresh time is not a valid `HH:MM`.
+    pub fn invalid_time(detail: impl Into<String>) -> Problem {
+        Problem::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid-time",
+            "Invalid time",
+            detail,
+        )
+    }
+
+    /// An hour-precision plugin was given a non-zero minute.
+    pub fn minute_not_allowed(detail: impl Into<String>) -> Problem {
+        Problem::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "minute-not-allowed",
+            "Minute not allowed",
             detail,
         )
     }

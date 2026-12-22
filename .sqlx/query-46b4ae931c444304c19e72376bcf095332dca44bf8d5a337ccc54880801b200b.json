@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO playlist_schedules (instance_id, user_id, frequency, hour, minute, precision, chosen, next_run_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?) ON CONFLICT (instance_id, user_id) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 7
+    },
+    "nullable": []
+  },
+  "hash": "46b4ae931c444304c19e72376bcf095332dca44bf8d5a337ccc54880801b200b"
+}

@@ -59,6 +59,7 @@ pub mod http;
 pub mod index_jobs;
 pub mod jobs;
 pub mod paths;
+mod playlist_acquirer;
 mod reload;
 mod serve_lock;
 mod server;

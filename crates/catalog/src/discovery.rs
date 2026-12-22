@@ -111,8 +111,6 @@ enum StoredAnswer {
     Artists(Vec<SuggestedArtist>),
     /// Suggested tracks.
     Tracks(Vec<SuggestedTrack>),
-    /// Generated playlists.
-    Playlists(Vec<GeneratedPlaylist>),
     /// Resolved ids of an earlier answer.
     Ids(Vec<Uuid>),
 }
@@ -246,46 +244,51 @@ impl DiscoveryService {
         Ok(Vec::new())
     }
 
-    /// Lists the playlists the discovery layer generated for a listener.
+    /// Lists the generated playlists one discovery instance has for a listener.
+    ///
+    /// The instance is asked only when its plugin's manifest declares
+    /// `generatedPlaylists`; a plugin without the section is never called for
+    /// generated playlists. The answer is not cached: scheduled refreshes can
+    /// run hourly, and a one-hour answer cache would serve stale playlists to
+    /// them.
     ///
     /// # Parameters
     ///
     /// - `user`: the listener.
+    /// - `instance_id`: the id of the discovery instance to ask.
     ///
     /// # Errors
     ///
-    /// Returns [`CatalogError`] when a stored answer cannot be read.
-    pub async fn playlists(&self, user: Uuid) -> Result<Vec<InstancePlaylist>, CatalogError> {
+    /// Returns [`CatalogError`] when the stored answer table cannot be read.
+    pub async fn playlists(
+        &self,
+        user: Uuid,
+        instance_id: Uuid,
+    ) -> Result<Vec<InstancePlaylist>, CatalogError> {
         let mut playlists = Vec::new();
         for instance in self.registry.layers(Layer::Discovery) {
+            if instance.id() != instance_id {
+                continue;
+            }
+            if instance.manifest().generated_playlists.is_none() {
+                continue;
+            }
             let Some(provider) = instance.discovery() else {
                 continue;
             };
             let Some(context) = self.users.user_context(instance.id(), user).await else {
                 continue;
             };
-            let key = format!("playlists|{}|{user}", instance.slug());
-            let generated = match self.answer(instance.id(), &key).await? {
-                Some(StoredAnswer::Playlists(cached)) => cached,
-                _ => match provider.playlists(&context).await {
-                    Ok(generated) => {
-                        self.store(
-                            instance.id(),
-                            &key,
-                            &StoredAnswer::Playlists(generated.clone()),
-                        )
-                        .await?;
-                        generated
-                    }
-                    Err(error) => {
-                        tracing::debug!(
-                            %error,
-                            instance = instance.slug().as_str(),
-                            "a discovery instance could not list its playlists"
-                        );
-                        continue;
-                    }
-                },
+            let generated = match provider.playlists(&context).await {
+                Ok(generated) => generated,
+                Err(error) => {
+                    tracing::debug!(
+                        %error,
+                        instance = instance.slug().as_str(),
+                        "a discovery instance could not list its playlists"
+                    );
+                    continue;
+                }
             };
             for playlist in generated {
                 playlists.push(InstancePlaylist {

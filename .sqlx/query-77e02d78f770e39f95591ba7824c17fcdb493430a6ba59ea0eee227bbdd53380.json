@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT c.user_id FROM provider_user_configs c LEFT JOIN playlist_schedules s ON s.instance_id = c.instance_id AND s.user_id = c.user_id WHERE c.instance_id = ? AND c.config IS NOT NULL AND s.user_id IS NULL",
+  "describe": {
+    "columns": [
+      {
+        "name": "user_id",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "provider_user_configs",
+            "name": "user_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "77e02d78f770e39f95591ba7824c17fcdb493430a6ba59ea0eee227bbdd53380"
+}

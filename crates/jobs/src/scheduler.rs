@@ -506,7 +506,7 @@ impl Scheduler {
             let Some(previous_run_at) = schedule.next_run_at else {
                 continue;
             };
-            let next_run_at = match due_next_run(&schedule.cron, now) {
+            let next_run_at = match next_cron_run(&schedule.cron, now) {
                 Ok(next_run_at) => next_run_at,
                 Err(error) => {
                     tracing::error!(schedule = %id, %error, "disabling a schedule whose expression is invalid");
@@ -598,7 +598,7 @@ impl Scheduler {
 
         for schedule in unscheduled {
             let id = decode_id(&schedule.id, "schedules")?;
-            let next_run_at = match due_next_run(&schedule.cron, now) {
+            let next_run_at = match next_cron_run(&schedule.cron, now) {
                 Ok(next_run_at) => next_run_at,
                 Err(error) => {
                     tracing::error!(schedule = %id, %error, "disabling a schedule whose expression is invalid");
@@ -698,11 +698,24 @@ fn parse_cron(expression: &str) -> Result<Cron, JobsError> {
 /// - `expression`: the cron expression, used in error messages only.
 /// - `after_ms`: the time to search from, in unix milliseconds.
 ///
+/// # Returns
+///
+/// The next occurrence strictly after `after_ms`, in unix milliseconds.
+///
 /// # Errors
 ///
 /// Returns [`JobsError::Cron`] when the expression cannot be parsed or when the
 /// search leaves the range croner can represent.
-fn due_next_run(expression: &str, after_ms: i64) -> Result<i64, JobsError> {
+///
+/// # Example
+///
+/// ```
+/// use hearthsound_jobs::next_cron_run;
+///
+/// let now = 1_700_000_000_000;
+/// assert!(next_cron_run("* * * * *", now).unwrap() > now);
+/// ```
+pub fn next_cron_run(expression: &str, after_ms: i64) -> Result<i64, JobsError> {
     let cron = parse_cron(expression)?;
     next_occurrence_ms(&cron, after_ms, expression)
 }

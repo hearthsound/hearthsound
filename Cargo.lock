@@ -1579,6 +1579,7 @@ name = "hearthsound-activity"
 version = "0.1.7"
 dependencies = [
  "async-trait",
+ "chrono",
  "hearthsound-catalog",
  "hearthsound-config",
  "hearthsound-core",
@@ -1586,6 +1587,7 @@ dependencies = [
  "hearthsound-jobs",
  "hearthsound-library",
  "hearthsound-plugin-host",
+ "rand 0.10.3",
  "serde",
  "serde_json",
  "sqlx",

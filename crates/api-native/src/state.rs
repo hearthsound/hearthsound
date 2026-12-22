@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use hearthsound_acquire::orchestrator::AcquisitionOrchestrator;
-use hearthsound_activity::ActivityService;
+use hearthsound_activity::{ActivityService, PlaylistSchedules};
 use hearthsound_auth::{
     ApiKeys, AppPasswords, Authenticator, Quotas, Sessions, SetupGate, TrustedProxies,
     UserSettings, Users,
@@ -103,6 +103,8 @@ pub struct NativeServices {
     /// The plugin tables: the installed rows, their staged upgrades, and the
     /// repositories an administrator registered.
     pub plugin_repository: PluginRepository,
+    /// The per-link generated-playlist refresh schedules.
+    pub playlist_schedules: Arc<PlaylistSchedules>,
 }
 
 /// The shared state of the native router.

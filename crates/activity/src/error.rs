@@ -93,4 +93,15 @@ pub enum ActivityError {
         /// The track's client id.
         id: String,
     },
+
+    /// The job queue refused a scheduled discovery sync.
+    #[error(transparent)]
+    Jobs(#[from] hearthsound_jobs::JobsError),
+
+    /// A stored playlist schedule holds a value outside its constraints.
+    #[error("stored playlist schedule has an invalid value `{value}`")]
+    CorruptSchedule {
+        /// The stored value that could not be decoded.
+        value: String,
+    },
 }

@@ -151,6 +151,10 @@ async fn an_account_link_export_needs_a_scrobble_or_discovery_layer() {
     let archive = dir.path().join("catalog-account-link.hsplugin");
     archive_with_source(&fixture_plugin(SCROBBLE_FIXTURE), &archive, |manifest| {
         manifest["provides"] = serde_json::json!(["catalog"]);
+        manifest
+            .as_object_mut()
+            .unwrap()
+            .remove("generatedPlaylists");
     });
 
     let error = host.install(&archive).await.unwrap_err();

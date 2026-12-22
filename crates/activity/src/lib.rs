@@ -85,6 +85,7 @@ mod listen_session;
 mod now_playing;
 mod play;
 mod play_queues;
+mod playlist_schedule;
 mod playlists;
 mod ratings;
 mod reports;
@@ -95,8 +96,7 @@ mod session;
 pub use annotations::{Annotation, MAX_IDS_PER_QUERY, disliked_ids, load as load_annotations};
 pub use bookmarks::{Bookmark, Bookmarks};
 pub use discovery_sync::{
-    DISCOVERY_SYNC_JOB_KIND, DISCOVERY_SYNC_SCHEDULE, DiscoverySyncJobHandler,
-    DiscoverySyncPayload, SyncReport,
+    DISCOVERY_SYNC_JOB_KIND, DiscoverySyncJobHandler, DiscoverySyncPayload, PlaylistAcquirer,
 };
 pub use error::ActivityError;
 pub use feedback::{clear, dislike, like, refresh_user_library_pin, unlike};
@@ -108,6 +108,11 @@ pub use now_playing::{
 };
 pub use play::Plays;
 pub use play_queues::{PlayQueues, SavedQueue};
+pub use playlist_schedule::{
+    DEFAULT_SCHEDULE_HOUR, PLAYLIST_SCHEDULE_JOB_KIND, PLAYLIST_SCHEDULE_TICK, PlaylistSchedule,
+    PlaylistScheduleJobHandler, PlaylistSchedules, ScheduleError, parse_time, random_minute,
+    schedule_policy,
+};
 pub use playlists::{
     EXPIRE_JOB_KIND, EXPIRE_SCHEDULE, ExpireJobHandler, MAX_PLAYLIST_NAME, Playlist, PlaylistEntry,
     PlaylistUpdate, Playlists, SyncedPlaylist, refresh_playlist_pin,

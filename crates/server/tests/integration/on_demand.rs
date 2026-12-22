@@ -20,14 +20,15 @@ use hearthsound_acquire::orchestrator::{AcquireRequest, AcquisitionOrchestrator}
 use hearthsound_acquire::repo::{AcquisitionRow, ListFilter};
 use hearthsound_catalog::CatalogService;
 use hearthsound_config::{SettingValue, keys};
-use hearthsound_core::{AcquisitionState, Availability, EntityId, EntityKind, Layer};
+use hearthsound_core::{AcquisitionState, Availability, EntityId, EntityKind, Layer, Priority};
 use hearthsound_library::{AlbumInput, ArtistCredit, LibraryRepository, TrackInput};
 use hearthsound_media::{Container, probe};
 use hearthsound_plugin_host::{InstanceSpec, PluginRepository, PluginSource};
 use hearthsound_server::Services;
 use hearthsound_test_support::audio::{AudioFixture, AudioFormat, TrackTags};
 use hearthsound_test_support::{
-    ACQUISITION_FIXTURE, ALBUM_CATALOG, FAKE_YT_DLP, PROCESS_FIXTURE, fixture_plugin, fixture_tool,
+    ACQUISITION_FIXTURE, ALBUM_CATALOG, FAKE_YT_DLP, PROCESS_FIXTURE, SCROBBLE_FIXTURE,
+    fixture_plugin, fixture_tool,
 };
 use reqwest::StatusCode;
 use reqwest::header::{ACCEPT_RANGES, CONTENT_RANGE, CONTENT_TYPE, RANGE, RETRY_AFTER};
@@ -1439,5 +1440,190 @@ async fn an_unconfigured_tool_fails_the_acquisition() {
             .as_deref()
             .is_some_and(|message| message.contains("not-configured"))),
         "the log should name the missing tool: {entries:?}"
+    );
+}
+
+/// Installs the album catalog, acquisition fixture and scrobble discovery
+/// fixture, links the discovery service to `owner`, and returns the discovery
+/// instance id and the resolved first track.
+///
+/// # Parameters
+///
+/// - `fixture`: the running server.
+/// - `owner`: the listener the discovery link belongs to.
+async fn install_scheduled_playlists(
+    fixture: &Fixture,
+    owner: uuid::Uuid,
+) -> (uuid::Uuid, EntityId) {
+    let services = &fixture.services;
+    let downloads = downloads_dir(fixture);
+    let catalog_installed = services
+        .plugins()
+        .install(&fixture_plugin(ALBUM_CATALOG))
+        .await
+        .unwrap();
+    let catalog_registration = PluginRepository::new(services.database())
+        .register(&catalog_installed, PluginSource::Sideload)
+        .await
+        .unwrap();
+    services
+        .instances()
+        .create(&InstanceSpec {
+            slug: CATALOG_SLUG.to_owned(),
+            plugin_id: catalog_registration.id,
+            display_name: "Album catalog".to_owned(),
+            server_config: json!({
+                "searchResults": [{ "text": "song 1", "track": 1 }]
+            }),
+            host_config: Value::Null,
+        })
+        .await
+        .unwrap();
+    services
+        .instances()
+        .set_layer(Layer::Catalog, &[CATALOG_SLUG.to_owned()])
+        .await
+        .unwrap();
+    install_acquisition(services, &downloads, "normal", 1).await;
+    place_audio(&downloads).await;
+
+    let discovery_installed = services
+        .plugins()
+        .install(&fixture_plugin(SCROBBLE_FIXTURE))
+        .await
+        .unwrap();
+    let discovery_registration = PluginRepository::new(services.database())
+        .register(&discovery_installed, PluginSource::Sideload)
+        .await
+        .unwrap();
+    services
+        .instances()
+        .create(&InstanceSpec {
+            slug: "discovery".to_owned(),
+            plugin_id: discovery_registration.id,
+            display_name: "Generated Playlists".to_owned(),
+            server_config: json!({
+                "endpoint": "http://127.0.0.1:9",
+                "playlists": [{
+                    "reference": "daily-jams",
+                    "name": "Daily Jams",
+                    "tracks": [{
+                        "title": "Fixture Song 1",
+                        "artists": ["Fixture Artist"]
+                    }]
+                }]
+            }),
+            host_config: Value::Null,
+        })
+        .await
+        .unwrap();
+    let discovery_id = services.instances().get("discovery").await.unwrap().id;
+    services
+        .instances()
+        .set_layer(Layer::Discovery, &["discovery".to_owned()])
+        .await
+        .unwrap();
+    services.registry().rebuild().await.unwrap();
+    services
+        .native_state()
+        .user_configs()
+        .put(
+            discovery_id,
+            owner,
+            Some("fixture-user".to_owned()),
+            &json!({ "token": "good" }),
+        )
+        .await
+        .unwrap();
+    let track = resolve_track(services.catalog(), 1).await;
+    (discovery_id, track)
+}
+
+/// Makes the owner's playlist schedule row due and fires it.
+///
+/// # Parameters
+///
+/// - `fixture`: the running server.
+/// - `discovery_id`: the discovery instance the link belongs to.
+/// - `owner`: the listener the link belongs to.
+async fn fire_playlist_schedule(fixture: &Fixture, discovery_id: uuid::Uuid, owner: uuid::Uuid) {
+    let now = hearthsound_activity::now_millis();
+    let schedules = fixture.services.playlist_schedules();
+    schedules.reconcile(now).await.unwrap();
+    sqlx::query(
+        "UPDATE playlist_schedules SET next_run_at = ? WHERE instance_id = ? AND user_id = ?",
+    )
+    .bind(now - 1000)
+    .bind(discovery_id.as_bytes().as_slice())
+    .bind(owner.as_bytes().as_slice())
+    .execute(fixture.services.database().writer())
+    .await
+    .unwrap();
+    schedules.fire_due(now).await.unwrap();
+}
+
+/// A scheduled generated-playlist refresh acquires its missing tracks at
+/// background priority and the file lands in the cache storage class.
+#[tokio::test]
+async fn a_scheduled_generated_playlist_acquires_its_missing_tracks() {
+    let fixture = Fixture::new().await;
+    let services = Arc::clone(&fixture.services);
+    let (discovery_id, track) = install_scheduled_playlists(&fixture, fixture.user_id).await;
+
+    fire_playlist_schedule(&fixture, discovery_id, fixture.user_id).await;
+
+    let mut rows = Vec::new();
+    for _ in 0..1500 {
+        rows = ledger_rows(services.orchestrator(), track).await;
+        if !rows.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let row = rows
+        .first()
+        .expect("the scheduled sync started an acquisition");
+    assert_eq!(row.reason, "generated-playlist");
+    assert_eq!(row.priority, Priority::Background);
+    wait_for_state(services.orchestrator(), row.id, AcquisitionState::Completed).await;
+
+    let imported = services.config().paths.cache.join(FIRST_REL_PATH);
+    assert!(imported.is_file(), "the file landed in the cache class");
+    let in_library = services.config().paths.library.join(FIRST_REL_PATH);
+    assert!(
+        !in_library.exists(),
+        "a generated playlist's track stays out of the library root"
+    );
+}
+
+/// A listener without the acquire permission gets the generated playlist and
+/// no acquisitions.
+#[tokio::test]
+async fn a_generated_playlist_acquires_nothing_without_permission() {
+    let fixture = Fixture::new().await;
+    let services = Arc::clone(&fixture.services);
+    let (listener_id, _key) = crate::multi_user::create_user(&fixture, "listener", false).await;
+    let (discovery_id, track) = install_scheduled_playlists(&fixture, listener_id).await;
+
+    fire_playlist_schedule(&fixture, discovery_id, listener_id).await;
+
+    let mut stored = 0_i64;
+    for _ in 0..1500 {
+        stored = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM playlists WHERE owner_user_id = ? AND source_ref = 'daily-jams'",
+        )
+        .bind(listener_id.as_bytes().as_slice())
+        .fetch_one(services.database().readers())
+        .await
+        .unwrap();
+        if stored > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(stored, 1, "the playlist was imported");
+    assert!(
+        ledger_rows(services.orchestrator(), track).await.is_empty(),
+        "nothing was acquired without the permission"
     );
 }

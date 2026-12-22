@@ -216,7 +216,8 @@ pub struct AvailablePluginView {
 #[derive(Debug, Clone, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct UnavailableView {
-    /// A stable code: `no-compatible-version` or `no-such-version`.
+    /// A stable code: `no-compatible-version`, `no-such-version` or
+    /// `requires-newer-server`.
     pub code: String,
     /// Why the plugin is unavailable, in words.
     pub detail: String,
@@ -1020,11 +1021,12 @@ fn available_plugin_view(plugin: AvailablePlugin) -> AvailablePluginView {
 ///
 /// # Returns
 ///
-/// `no-compatible-version` or `no-such-version`.
+/// `no-compatible-version`, `no-such-version` or `requires-newer-server`.
 fn unavailable_code(reason: &Unavailable) -> &'static str {
     match reason {
         Unavailable::NoCompatibleVersion { .. } => "no-compatible-version",
         Unavailable::NoSuchVersion { .. } => "no-such-version",
+        Unavailable::RequiresNewerServer { .. } => "requires-newer-server",
     }
 }
 
@@ -1322,5 +1324,9 @@ mod tests {
             offered: vec!["0.1.0".to_owned()],
         };
         assert_eq!(unavailable_code(&reason), "no-such-version");
+        let reason = Unavailable::RequiresNewerServer {
+            required: "0.2.0".to_owned(),
+        };
+        assert_eq!(unavailable_code(&reason), "requires-newer-server");
     }
 }

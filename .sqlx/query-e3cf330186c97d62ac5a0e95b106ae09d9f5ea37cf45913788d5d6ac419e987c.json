@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO playlist_schedules (instance_id, user_id, frequency, hour, minute, precision, chosen, next_run_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?) ON CONFLICT (instance_id, user_id) DO UPDATE SET frequency = excluded.frequency, hour = excluded.hour, minute = excluded.minute, precision = excluded.precision, chosen = 1, next_run_at = excluded.next_run_at",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 7
+    },
+    "nullable": []
+  },
+  "hash": "e3cf330186c97d62ac5a0e95b106ae09d9f5ea37cf45913788d5d6ac419e987c"
+}

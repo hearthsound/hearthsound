@@ -1,10 +1,10 @@
-//! The `discovery.sync` job: the generated playlists of every linked service.
+//! The `discovery.sync` job: the generated playlists of one linked service.
 //!
 //! A discovery service generates playlists for one listener - a weekly
 //! selection, a mix built from what they played - and the server keeps them as
 //! the listener's own temporary playlists. This module is the job that reads
-//! them: for one listener or for every listener with a link, it asks the
-//! discovery layer for the generated playlists, resolves the suggested tracks
+//! them: for one listener and one discovery instance, it asks the discovery
+//! layer for the instance's generated playlists, resolves the suggested tracks
 //! into stored rows through the catalog, and writes the playlist into the slot
 //! its (owner, instance, reference) names.
 //!
@@ -26,20 +26,23 @@
 //! the expiry job deletes on its next pass. The sync skips it and leaves any
 //! copy an earlier sync stored to that job.
 //!
-//! The system schedule runs the job for every linked listener once a day; a
+//! One link's schedules are owned by [`crate::playlist_schedule`], whose minute
+//! tick enqueues this job for the user and instance of every due schedule. A
 //! listener who links a discovery instance gets the same job immediately
 //! through the account-linking route, which is what makes a freshly linked
-//! account show its playlists without waiting for the next morning.
+//! account show its playlists without waiting for the next scheduled run.
+//!
+//! Once a generated playlist is written, the handler hands its tracks to a
+//! [`PlaylistAcquirer`] so the missing ones are acquired on the owner's behalf.
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use hearthsound_catalog::DiscoveryService;
-use hearthsound_core::Layer;
+use hearthsound_core::EntityId;
 use hearthsound_core::events::{Audience, EventBus, PlaylistChanged, ServerEvent};
 use hearthsound_jobs::{Job, JobError, JobHandler};
-use hearthsound_plugin_host::{ProviderRegistry, UserConfigService};
+use hearthsound_plugin_host::ProviderRegistry;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -49,15 +52,6 @@ use crate::playlists::{Playlists, SyncedPlaylist};
 
 /// The job kind of the generated-playlist sync.
 pub const DISCOVERY_SYNC_JOB_KIND: &str = "discovery.sync";
-
-/// The cron expression of the daily generated-playlist sync: four in the
-/// morning.
-///
-/// A generated playlist changes at the pace of the services that produce it -
-/// weekly charts, daily mixes - so one pass a day is enough, and an early
-/// morning hour keeps the work out of the evening the listener is most likely
-/// to browse in.
-pub const DISCOVERY_SYNC_SCHEDULE: &str = "0 4 * * *";
 
 /// How long a generated playlist lives when the service names no expiry.
 ///
@@ -74,51 +68,59 @@ const WARM_ALBUMS: u32 = 20;
 
 /// The payload of a `discovery.sync` job.
 ///
-/// A job without a listener syncs every linked listener, which is what the
-/// system schedule enqueues. A job with one syncs just that listener, which is
-/// what a freshly stored link enqueues.
+/// Every job syncs one listener's link to one discovery instance: a freshly
+/// stored link enqueues it at once, and a due playlist schedule enqueues it
+/// for that link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiscoverySyncPayload {
-    /// The listener to sync, or `None` for every linked listener.
-    pub user_id: Option<Uuid>,
+    /// The listener whose playlists are synced.
+    pub user_id: Uuid,
+    /// The discovery instance to sync.
+    pub instance_id: Uuid,
 }
 
-/// What one sync pass wrote, and which listeners it could not sync.
+/// Asks for the missing tracks of a written generated playlist to be acquired.
 ///
-/// One listener's failure is not another's: a service that rejects one account's
-/// link must not keep the rest of the household's playlists from refreshing, so
-/// the pass collects the failures and carries on.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SyncReport {
-    /// How many playlists were written.
-    pub written: usize,
-    /// The listeners whose sync failed, in the order they were tried.
-    pub failed_users: Vec<Uuid>,
+/// Implemented by the composition root over the acquisition orchestrator,
+/// because this crate may not depend on the acquisition crate. A failed request
+/// is logged and never fails the sync: the playlist stands and the next refresh
+/// tries again.
+#[async_trait]
+pub trait PlaylistAcquirer: Send + Sync {
+    /// Requests the tracks of a written generated playlist on the owner's
+    /// behalf.
+    ///
+    /// # Parameters
+    ///
+    /// - `owner`: the listener who owns the playlist; their acquire permission
+    ///   and quota apply.
+    /// - `tracks`: the stored tracks of the written playlist, in order.
+    async fn acquire_missing(&self, owner: Uuid, tracks: &[EntityId]);
 }
 
 /// The generated-playlist sync.
 ///
 /// One handler is built by the composition root and registered for the job
-/// kind; it shares the discovery layer, the provider registry and the playlist
-/// repository with the rest of the process.
+/// kind; it shares the discovery layer, the provider registry, the playlist
+/// repository and the acquirer with the rest of the process.
 #[derive(Clone)]
 pub struct DiscoverySyncJobHandler {
     /// The discovery layer the generated playlists come from.
     discovery: Arc<DiscoveryService>,
-    /// The provider registry the linked listeners are read from.
+    /// The provider registry the instance is looked up in.
     registry: Arc<ProviderRegistry>,
-    /// The stored per-user links.
-    user_configs: UserConfigService,
     /// The playlist repository the slots are written through.
     playlists: Playlists,
     /// The event bus a written playlist is published on.
     events: Arc<EventBus>,
+    /// Where the tracks of a written playlist are handed for acquisition.
+    acquirer: Arc<dyn PlaylistAcquirer>,
 }
 
 impl std::fmt::Debug for DiscoverySyncJobHandler {
-    /// Reports the handler without the registry or the stored links, which
-    /// hold plugin configuration and tokens.
+    /// Reports the handler without the registry, which holds plugin
+    /// configuration and tokens.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("DiscoverySyncJobHandler")
     }
@@ -130,11 +132,12 @@ impl DiscoverySyncJobHandler {
     /// # Parameters
     ///
     /// - `discovery`: the discovery layer the generated playlists come from.
-    /// - `registry`: the provider registry, whose discovery layer decides
-    ///   which instances have linked listeners.
-    /// - `user_configs`: the stored per-user links.
+    /// - `registry`: the provider registry, whose instance entries name the
+    ///   slots a playlist belongs to.
     /// - `playlists`: the playlist repository.
     /// - `events`: the event bus a written playlist is published on.
+    /// - `acquirer`: where the tracks of a written playlist are handed for
+    ///   acquisition.
     ///
     /// # Returns
     ///
@@ -142,89 +145,34 @@ impl DiscoverySyncJobHandler {
     pub fn new(
         discovery: Arc<DiscoveryService>,
         registry: Arc<ProviderRegistry>,
-        user_configs: UserConfigService,
         playlists: Playlists,
         events: Arc<EventBus>,
+        acquirer: Arc<dyn PlaylistAcquirer>,
     ) -> DiscoverySyncJobHandler {
         DiscoverySyncJobHandler {
             discovery,
             registry,
-            user_configs,
             playlists,
             events,
+            acquirer,
         }
     }
 
-    /// Returns every listener linked to a discovery instance.
+    /// Syncs the generated playlists of one listener's link to one instance.
     ///
-    /// # Returns
-    ///
-    /// The listener ids in ascending order, each once even when they linked
-    /// several discovery instances.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ActivityError::ProviderConfig`] when a link table cannot be read.
-    pub async fn linked_users(&self) -> Result<Vec<Uuid>, ActivityError> {
-        let mut users = BTreeSet::new();
-        for instance in self.registry.layers(Layer::Discovery) {
-            if instance.discovery().is_none() {
-                continue;
-            }
-            for linked in self.user_configs.linked_users(instance.id()).await? {
-                users.insert(linked.user_id);
-            }
-        }
-        Ok(users.into_iter().collect())
-    }
-
-    /// Syncs the generated playlists of every linked listener.
-    ///
-    /// A listener whose sync fails is counted and logged, and the pass moves on
-    /// to the next one, so one service's rejected link cannot stop the rest of
-    /// the household from refreshing. The failure resurfaces at the next
-    /// scheduled pass.
-    ///
-    /// # Returns
-    ///
-    /// What the pass wrote and which listeners it could not sync.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ActivityError`] only when the linked listeners themselves
-    /// cannot be read.
-    pub async fn sync_all(&self) -> Result<SyncReport, ActivityError> {
-        let mut report = SyncReport::default();
-        for user in self.linked_users().await? {
-            match self.sync_user(user).await {
-                Ok(written) => report.written += written,
-                Err(error) => {
-                    tracing::warn!(
-                        %error,
-                        user = %user,
-                        "could not sync a listener's generated playlists"
-                    );
-                    report.failed_users.push(user);
-                }
-            }
-        }
-        Ok(report)
-    }
-
-    /// Syncs the generated playlists of one listener.
-    ///
-    /// Every playlist the listener's linked services generated is written to
-    /// its slot; a playlist that already exists keeps its id and has its fields
-    /// and tracks replaced. A playlist whose service expiry has already passed
-    /// is skipped, so a service that keeps listing a retired playlist does not
-    /// recreate it after the expiry job removed it. A suggested track no
-    /// catalog can name is dropped, and the rest of the playlist is written; a
-    /// catalog search that fails skips the whole playlist instead, because
-    /// writing the shorter list would delete the entries the failure merely hid.
+    /// Every playlist the service generated is written to its slot; a playlist
+    /// that already exists keeps its id and has its fields and tracks replaced.
+    /// A playlist whose service expiry has already passed is skipped, so a
+    /// service that keeps listing a retired playlist does not recreate it after
+    /// the expiry job removed it. A suggested track no catalog can name is
+    /// dropped, and the rest of the playlist is written; a catalog search that
+    /// fails skips the whole playlist instead, because writing the shorter list
+    /// would delete the entries the failure merely hid.
     ///
     /// # Parameters
     ///
     /// - `user`: the listener to sync.
+    /// - `instance_id`: the discovery instance to sync.
     ///
     /// # Returns
     ///
@@ -234,9 +182,9 @@ impl DiscoverySyncJobHandler {
     ///
     /// Returns [`ActivityError`] when a discovery answer, a catalog search or a
     /// playlist write fails.
-    pub async fn sync_user(&self, user: Uuid) -> Result<usize, ActivityError> {
+    pub async fn sync_link(&self, user: Uuid, instance_id: Uuid) -> Result<usize, ActivityError> {
         let now = now_millis();
-        let generated = self.discovery.playlists(user).await?;
+        let generated = self.discovery.playlists(user, instance_id).await?;
         let mut written = 0;
         for instance_playlist in generated {
             let summary = instance_playlist.playlist.summary;
@@ -327,6 +275,7 @@ impl DiscoverySyncJobHandler {
                     change: "synced".to_owned(),
                 }),
             );
+            self.acquirer.acquire_missing(user, &tracks).await;
             written += 1;
         }
         // Warm the Home shelf with the work the endpoint would do anyway. The
@@ -346,7 +295,7 @@ impl DiscoverySyncJobHandler {
 
 #[async_trait]
 impl JobHandler for DiscoverySyncJobHandler {
-    /// Syncs the listener the payload names, or every linked listener.
+    /// Syncs the listener's link to the instance the payload names.
     ///
     /// # Parameters
     ///
@@ -354,34 +303,24 @@ impl JobHandler for DiscoverySyncJobHandler {
     ///
     /// # Errors
     ///
-    /// Returns [`JobError`] when the payload is not the JSON this job writes or
-    /// when a sync fails, so the queue retries it on its retry schedule.
+    /// Returns [`JobError`] when the job carries no payload, the payload is not
+    /// the JSON this job writes, or the sync fails, so the queue retries it on
+    /// its retry schedule.
     async fn handle(&self, job: Job) -> Result<(), JobError> {
-        let payload = match job.payload.as_deref() {
-            Some(text) => serde_json::from_str::<DiscoverySyncPayload>(text).map_err(|error| {
-                JobError::new(format!("invalid discovery sync payload: {error}"))
-            })?,
-            None => DiscoverySyncPayload { user_id: None },
+        let Some(text) = job.payload.as_deref() else {
+            return Err(JobError::new("a discovery sync job needs a payload"));
         };
-        let report = match payload.user_id {
-            Some(user) => SyncReport {
-                written: self
-                    .sync_user(user)
-                    .await
-                    .map_err(|error| JobError::new(error.to_string()))?,
-                failed_users: Vec::new(),
-            },
-            // A pass that synced most listeners must not be retried wholesale
-            // because one of them failed; its failure resurfaces tomorrow.
-            None => self
-                .sync_all()
-                .await
-                .map_err(|error| JobError::new(error.to_string()))?,
-        };
+        let payload = serde_json::from_str::<DiscoverySyncPayload>(text)
+            .map_err(|error| JobError::new(format!("invalid discovery sync payload: {error}")))?;
+        let written = self
+            .sync_link(payload.user_id, payload.instance_id)
+            .await
+            .map_err(|error| JobError::new(error.to_string()))?;
         tracing::debug!(
             kind = %job.kind,
-            written = report.written,
-            failed = report.failed_users.len(),
+            written,
+            user = %payload.user_id,
+            instance_id = %payload.instance_id,
             "synced generated playlists"
         );
         Ok(())

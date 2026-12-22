@@ -58,11 +58,11 @@ const MAX_INDEX_BYTES: u64 = 8 * 1024 * 1024;
 
 /// One index document.
 ///
-/// The struct matches the index format v1 exactly; a document that carries an
-/// unknown member or a member of the wrong type is rejected as
-/// [`IndexError::Malformed`] rather than read in part.
+/// The struct matches the index format v1; members it does not know are
+/// ignored so a future index field never breaks an older server, while a known
+/// member of the wrong type is rejected as [`IndexError::Malformed`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct Index {
     /// The index format version; only version 1 is defined.
     pub format_version: u32,
@@ -91,7 +91,7 @@ impl Index {
 
 /// One plugin an index lists.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct IndexPlugin {
     /// The plugin id from the plugin's manifest.
     pub id: String,
@@ -128,21 +128,22 @@ impl IndexPlugin {
         self.versions.iter().find(|entry| entry.version == version)
     }
 
-    /// Returns the newest version that targets an API this server hosts.
+    /// Returns the newest version this server can host.
     ///
-    /// A version is compatible when its `api` names a version in
-    /// [`SUPPORTED_APIS`](crate::manifest::SUPPORTED_APIS). Versions are
-    /// compared as semantic versions; an entry whose `version` is not a semantic
-    /// version is ignored, because the newest usable version cannot be decided
-    /// for it.
+    /// A version is hostable when its `api` names a version in
+    /// [`SUPPORTED_APIS`](crate::manifest::SUPPORTED_APIS) and its
+    /// `minServerVersion`, when present, is no newer than this server, see
+    /// [`IndexVersion::hostable`]. Versions are compared as semantic versions;
+    /// an entry whose `version` is not a semantic version is ignored, because
+    /// the newest usable version cannot be decided for it.
     ///
     /// # Returns
     ///
-    /// The newest compatible version, or `None` when the plugin offers none.
+    /// The newest hostable version, or `None` when the plugin offers none.
     pub fn newest_compatible(&self) -> Option<&IndexVersion> {
         self.versions
             .iter()
-            .filter(|entry| SUPPORTED_APIS.contains(&entry.api.as_str()))
+            .filter(|entry| entry.hostable())
             .filter_map(|entry| {
                 semver::Version::parse(&entry.version)
                     .ok()
@@ -157,34 +158,59 @@ impl IndexPlugin {
     /// # Returns
     ///
     /// [`Unavailable::NoCompatibleVersion`] when no version targets an API
-    /// version this server hosts, `None` when at least one does.
+    /// version this server hosts, [`Unavailable::RequiresNewerServer`] when
+    /// every API-compatible version needs a newer Hearthsound, and `None` when
+    /// at least one version is hostable.
     pub fn unavailable(&self) -> Option<Unavailable> {
-        if self
+        let compatible: Vec<&IndexVersion> = self
             .versions
             .iter()
-            .any(|entry| SUPPORTED_APIS.contains(&entry.api.as_str()))
-        {
+            .filter(|entry| SUPPORTED_APIS.contains(&entry.api.as_str()))
+            .collect();
+        if compatible.is_empty() {
+            return Some(Unavailable::NoCompatibleVersion {
+                supported: SUPPORTED_APIS_LIST,
+                offered: self
+                    .versions
+                    .iter()
+                    .map(|entry| entry.api.clone())
+                    .collect(),
+            });
+        }
+        if compatible.iter().any(|entry| entry.hostable()) {
             return None;
         }
-        Some(Unavailable::NoCompatibleVersion {
-            supported: SUPPORTED_APIS_LIST,
-            offered: self
-                .versions
+        let lowest = compatible
+            .iter()
+            .filter_map(|entry| {
+                let text = entry.min_server_version.as_deref()?;
+                let version = semver::Version::parse(text).ok()?;
+                Some((version, text))
+            })
+            .min_by(|left, right| left.0.cmp(&right.0));
+        let required = match lowest {
+            Some((_, text)) => text.to_owned(),
+            None => compatible
                 .iter()
-                .map(|entry| entry.api.clone())
-                .collect(),
-        })
+                .find_map(|entry| entry.min_server_version.clone())
+                .unwrap_or_default(),
+        };
+        Some(Unavailable::RequiresNewerServer { required })
     }
 }
 
 /// One published version of a plugin.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct IndexVersion {
     /// The plugin's version.
     pub version: String,
     /// The plugin API version the component targets.
     pub api: String,
+    /// The oldest Hearthsound server that can host this version, when the
+    /// publisher declared one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_server_version: Option<String>,
     /// The download URL of the `.hsplugin` archive.
     pub url: String,
     /// The SHA-256 of the archive, as lowercase hexadecimal.
@@ -201,6 +227,42 @@ pub struct IndexVersion {
 }
 
 impl IndexVersion {
+    /// Returns whether this server can host the version.
+    ///
+    /// The version must target an API in
+    /// [`SUPPORTED_APIS`](crate::manifest::SUPPORTED_APIS) and either declare
+    /// no `minServerVersion` or declare a SemVer one no newer than this server.
+    /// An unparseable `minServerVersion` is not hostable.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use hearthsound_plugin_host::index::IndexVersion;
+    ///
+    /// let version: IndexVersion = serde_json::from_str(r#"{
+    ///   "version": "0.2.0",
+    ///   "api": "hearthsound:plugin@0.5.0",
+    ///   "minServerVersion": "0.0.1",
+    ///   "url": "https://example.com/plugin.hsplugin",
+    ///   "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    ///   "size": 1,
+    ///   "publishedAt": "2026-01-01T00:00:00Z",
+    ///   "changelog": "",
+    ///   "permissions": {}
+    /// }"#).unwrap();
+    /// assert!(version.hostable());
+    /// ```
+    pub fn hostable(&self) -> bool {
+        if !SUPPORTED_APIS.contains(&self.api.as_str()) {
+            return false;
+        }
+        match &self.min_server_version {
+            None => true,
+            Some(text) => semver::Version::parse(text)
+                .is_ok_and(|required| required <= crate::manifest::server_version()),
+        }
+    }
+
     /// Decodes the declared SHA-256 into its thirty-two bytes.
     ///
     /// # Returns
@@ -259,6 +321,13 @@ pub enum Unavailable {
         requested: String,
         /// The versions the index offers, in index order.
         offered: Vec<String>,
+    },
+    /// Every version of the plugin that targets a supported API needs a newer
+    /// Hearthsound server.
+    #[error("requires Hearthsound {required} or later")]
+    RequiresNewerServer {
+        /// The oldest server version the plugin needs.
+        required: String,
     },
 }
 
@@ -1020,6 +1089,7 @@ mod tests {
         IndexVersion {
             version: version.to_owned(),
             api: api.to_owned(),
+            min_server_version: None,
             url: format!("https://example.com/com.example.hello-{version}.hsplugin"),
             sha256: FIXTURE_SHA256.to_owned(),
             size: 1,
@@ -1115,5 +1185,56 @@ mod tests {
         let mut uppercase = entry;
         uppercase.sha256 = FIXTURE_SHA256.to_uppercase();
         assert_eq!(uppercase.sha256_digest(), None);
+    }
+
+    #[test]
+    fn an_index_tolerates_unknown_fields_at_every_level() {
+        let mut value: serde_json::Value = serde_json::from_str(&document(true)).unwrap();
+        value["futureTop"] = serde_json::json!(true);
+        value["plugins"][0]["futurePlugin"] = serde_json::json!(true);
+        value["plugins"][0]["versions"][0]["futureVersion"] = serde_json::json!(true);
+        let index: Index = serde_json::from_value(value).unwrap();
+        assert_eq!(index.plugins.len(), 1);
+        assert_eq!(index.plugins[0].versions.len(), 1);
+    }
+
+    #[test]
+    fn a_version_requiring_a_newer_server_is_skipped() {
+        let mut newer = version("2.0.0", "hearthsound:plugin@0.5.0");
+        newer.min_server_version = Some("99.0.0".to_owned());
+        let plugin = plugin(vec![version("1.0.0", "hearthsound:plugin@0.5.0"), newer]);
+
+        assert_eq!(plugin.newest_compatible().unwrap().version, "1.0.0");
+        assert_eq!(plugin.unavailable(), None);
+    }
+
+    #[test]
+    fn a_plugin_requiring_a_newer_server_says_so() {
+        let mut lower = version("1.0.0", "hearthsound:plugin@0.5.0");
+        lower.min_server_version = Some("99.0.0".to_owned());
+        let mut higher = version("2.0.0", "hearthsound:plugin@0.5.0");
+        higher.min_server_version = Some("99.1.0".to_owned());
+        let plugin = plugin(vec![higher, lower]);
+
+        assert!(plugin.newest_compatible().is_none());
+        assert_eq!(
+            plugin.unavailable(),
+            Some(Unavailable::RequiresNewerServer {
+                required: "99.0.0".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn a_min_server_version_at_or_below_the_server_is_hostable() {
+        let mut entry = version("1.0.0", "hearthsound:plugin@0.5.0");
+        entry.min_server_version = Some("0.0.1".to_owned());
+        assert!(entry.hostable());
+        let plugin = plugin(vec![entry]);
+        assert_eq!(plugin.newest_compatible().unwrap().version, "1.0.0");
+
+        let mut malformed = version("1.0.0", "hearthsound:plugin@0.5.0");
+        malformed.min_server_version = Some("not-a-version".to_owned());
+        assert!(!malformed.hostable());
     }
 }

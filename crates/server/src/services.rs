@@ -52,8 +52,9 @@ use std::sync::Arc;
 use hearthsound_acquire::orchestrator::{AcquisitionOrchestrator, AcquisitionStorage};
 use hearthsound_acquire::prefetch::PrefetchScheduler;
 use hearthsound_activity::{
-    ActivityService, DISCOVERY_SYNC_JOB_KIND, DISCOVERY_SYNC_SCHEDULE, DiscoverySyncJobHandler,
-    EXPIRE_JOB_KIND, EXPIRE_SCHEDULE, ExpireJobHandler, SCROBBLE_DELIVER_JOB_KIND,
+    ActivityService, DISCOVERY_SYNC_JOB_KIND, DiscoverySyncJobHandler, EXPIRE_JOB_KIND,
+    EXPIRE_SCHEDULE, ExpireJobHandler, PLAYLIST_SCHEDULE_JOB_KIND, PLAYLIST_SCHEDULE_TICK,
+    PlaylistScheduleJobHandler, PlaylistSchedules, SCROBBLE_DELIVER_JOB_KIND,
     SCROBBLE_DELIVER_SCHEDULE, ScrobbleDeliverJobHandler, ScrobbleDeliverer, ScrobbleOutbox,
     ScrobbleTargets,
 };
@@ -100,6 +101,7 @@ use crate::jobs::{
     KvSweepJobHandler, PLUGIN_HEALTH_JOB_KIND, PLUGIN_HEALTH_SCHEDULE, PLUGIN_KV_SWEEP_CRON,
     PLUGIN_KV_SWEEP_JOB_KIND, PluginHealthJobHandler,
 };
+use crate::playlist_acquirer::GeneratedPlaylistAcquirer;
 use crate::web::WebAssets;
 
 /// Every long-lived service of one server process.
@@ -176,6 +178,8 @@ pub struct Services {
     scrobble_deliverer: Arc<ScrobbleDeliverer>,
     /// The generated-playlist sync job.
     discovery_sync: Arc<DiscoverySyncJobHandler>,
+    /// The per-link generated-playlist refresh schedules.
+    playlist_schedules: Arc<PlaylistSchedules>,
     /// Keeps managed files in the root their pins imply and the cache within
     /// its limits.
     maintainer: Arc<StorageMaintainer>,
@@ -454,6 +458,11 @@ impl Services {
         .with_signal(maintenance.clone());
 
         let queue = Arc::new(JobQueue::new(&database, QueueOptions::default()));
+        let playlist_schedules = Arc::new(PlaylistSchedules::new(
+            &database,
+            Arc::clone(&registry),
+            Arc::clone(&queue),
+        ));
         catalog.attach_queue(Arc::clone(&queue));
         let mut runner = JobRunner::new(Arc::clone(&queue), JobRunnerOptions::default());
         runner.register(
@@ -499,14 +508,24 @@ impl Services {
                 &scrobble_deliverer,
             ))),
         );
+        let generated_playlist_acquirer = Arc::new(GeneratedPlaylistAcquirer::new(
+            Arc::clone(&orchestrator),
+            Users::new(&database),
+        ));
         let discovery_sync = Arc::new(DiscoverySyncJobHandler::new(
             Arc::clone(&discovery),
             Arc::clone(&registry),
-            user_configs,
             activity.playlists().clone(),
             Arc::clone(&events),
+            generated_playlist_acquirer,
         ));
         runner.register(DISCOVERY_SYNC_JOB_KIND, discovery_sync.clone());
+        runner.register(
+            PLAYLIST_SCHEDULE_JOB_KIND,
+            Arc::new(PlaylistScheduleJobHandler::new(Arc::clone(
+                &playlist_schedules,
+            ))),
+        );
         let update_handler: Arc<dyn JobHandler> = update_job.clone();
         runner.register(UPDATE_CHECK_JOB_KIND, update_handler);
         runner.register(
@@ -553,8 +572,8 @@ impl Services {
             .await?;
         scheduler
             .upsert(ScheduleSpec::system(
-                DISCOVERY_SYNC_JOB_KIND,
-                DISCOVERY_SYNC_SCHEDULE,
+                PLAYLIST_SCHEDULE_JOB_KIND,
+                PLAYLIST_SCHEDULE_TICK,
             ))
             .await?;
         scheduler
@@ -626,6 +645,7 @@ impl Services {
             activity,
             scrobble_deliverer,
             discovery_sync,
+            playlist_schedules,
             maintainer,
             maintenance,
             uploads,
@@ -857,9 +877,14 @@ impl Services {
     /// Returns the generated-playlist sync job.
     ///
     /// The account routes enqueue it when a listener links a discovery
-    /// instance, and the system schedule runs it for every linked listener.
+    /// instance, and a due playlist schedule enqueues it for its link.
     pub fn discovery_sync(&self) -> &Arc<DiscoverySyncJobHandler> {
         &self.discovery_sync
+    }
+
+    /// Returns the per-link generated-playlist refresh schedules.
+    pub fn playlist_schedules(&self) -> &Arc<PlaylistSchedules> {
+        &self.playlist_schedules
     }
 
     /// Returns the storage maintainer.
@@ -913,6 +938,7 @@ impl Services {
             update_checker: Arc::clone(&self.update_checker),
             update_job: Arc::clone(&self.update_job),
             plugin_repository: self.plugin_repository.clone(),
+            playlist_schedules: Arc::clone(&self.playlist_schedules),
         })
     }
 

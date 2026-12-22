@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE playlist_schedules SET frequency = ?, minute = ?, precision = ?, next_run_at = ? WHERE instance_id = ? AND user_id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 6
+    },
+    "nullable": []
+  },
+  "hash": "9ccc781e3313ac0db6075c2c9f284887417051cd638031ed27371d3a61f393c2"
+}

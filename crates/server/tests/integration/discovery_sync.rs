@@ -9,6 +9,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use hearthsound_core::Layer;
@@ -26,6 +28,16 @@ use crate::common::Fixture;
 
 /// How long a test waits for the running job to write its playlist.
 const SYNC_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Returns the instance id of the `discovery` fixture instance.
+fn discovery_id(fixture: &Fixture) -> Uuid {
+    fixture
+        .services
+        .registry()
+        .instance("discovery")
+        .unwrap()
+        .id()
+}
 
 /// Installs a fixture plugin, returning its plugin id.
 async fn install_plugin(fixture: &Fixture, archive: &str) -> String {
@@ -223,7 +235,7 @@ async fn linking_a_discovery_service_syncs_its_playlists() {
     let refreshed = fixture
         .services
         .discovery_sync()
-        .sync_user(fixture.user_id)
+        .sync_link(fixture.user_id, discovery_id(&fixture))
         .await
         .unwrap();
     assert_eq!(refreshed, 1);
@@ -280,7 +292,7 @@ async fn an_expired_generated_playlist_is_not_stored() {
     let written = fixture
         .services
         .discovery_sync()
-        .sync_user(fixture.user_id)
+        .sync_link(fixture.user_id, discovery_id(&fixture))
         .await
         .unwrap();
 
@@ -300,14 +312,14 @@ async fn an_expired_generated_playlist_is_not_stored() {
     assert_eq!(after.tracks, 0, "the sync wrote no entries into the slot");
 }
 
-/// The daily sync covers every listener linked to a discovery instance and
-/// leaves an unlinked account alone.
+/// A due schedule syncs only its own link, and advances its fire time once.
 #[tokio::test]
-async fn the_schedule_syncs_every_linked_listener() {
+async fn a_due_schedule_syncs_only_its_link() {
     let fixture = Fixture::new().await;
     install_layers(&fixture).await;
     link(&fixture).await;
-    let unlinked = hearthsound_auth::Users::new(fixture.services.database())
+    wait_for_playlist(&fixture, fixture.user_id).await;
+    let other = hearthsound_auth::Users::new(fixture.services.database())
         .create(
             &fixture.services.settings().current(),
             &hearthsound_auth::NewUser::new("other", "Other", "hunter22", false),
@@ -315,33 +327,72 @@ async fn the_schedule_syncs_every_linked_listener() {
         .await
         .unwrap();
 
-    fixture.services.discovery_sync().sync_all().await.unwrap();
+    let now = hearthsound_activity::now_millis();
+    let schedules = fixture.services.playlist_schedules();
+    schedules.reconcile(now).await.unwrap();
+    sqlx::query("DELETE FROM playlists WHERE owner_user_id = ?")
+        .bind(fixture.user_id.as_bytes().as_slice())
+        .execute(fixture.services.database().writer())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE playlist_schedules SET next_run_at = ? WHERE user_id = ?")
+        .bind(now - 1000)
+        .bind(fixture.user_id.as_bytes().as_slice())
+        .execute(fixture.services.database().writer())
+        .await
+        .unwrap();
 
-    assert!(
-        generated_playlist(&fixture, fixture.user_id)
+    schedules.fire_due(now).await.unwrap();
+    wait_for_playlist(&fixture, fixture.user_id).await;
+    assert_eq!(schedules.fire_due(now).await.unwrap(), 0);
+
+    use sqlx::Row;
+    let row =
+        sqlx::query("SELECT next_run_at, last_run_at FROM playlist_schedules WHERE user_id = ?")
+            .bind(fixture.user_id.as_bytes().as_slice())
+            .fetch_one(fixture.services.database().readers())
             .await
-            .is_some(),
-        "the linked listener holds the generated playlist"
-    );
+            .unwrap();
+    let next_run_at: i64 = row.get("next_run_at");
+    let last_run_at: i64 = row.get("last_run_at");
     assert!(
-        generated_playlist(&fixture, unlinked.id).await.is_none(),
+        next_run_at > now,
+        "the schedule advanced to a future fire time"
+    );
+    assert_eq!(last_run_at, now - 1000);
+    let other_rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM playlist_schedules WHERE user_id = ?")
+            .bind(other.id.as_bytes().as_slice())
+            .fetch_one(fixture.services.database().readers())
+            .await
+            .unwrap();
+    assert_eq!(other_rows, 0, "an unlinked account has no schedule row");
+    assert!(
+        generated_playlist(&fixture, other.id).await.is_none(),
         "an unlinked account gets no generated playlist"
     );
 }
 
-/// The system schedule runs the sync every morning.
+/// The minute tick job is registered and the old daily sync schedule is gone.
 #[tokio::test]
-async fn the_discovery_sync_schedule_is_registered() {
+async fn the_playlist_schedule_tick_is_registered() {
     let fixture = Fixture::new().await;
 
     let cron: String = sqlx::query_scalar(
-        "SELECT cron FROM schedules WHERE kind = 'discovery.sync' AND owner_user_id IS NULL",
+        "SELECT cron FROM schedules WHERE kind = 'discovery.schedule' AND owner_user_id IS NULL",
     )
     .fetch_one(fixture.services.database().readers())
     .await
     .unwrap();
+    assert_eq!(cron, "* * * * *");
 
-    assert_eq!(cron, "0 4 * * *");
+    let old: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM schedules WHERE kind = 'discovery.sync' AND owner_user_id IS NULL",
+    )
+    .fetch_one(fixture.services.database().readers())
+    .await
+    .unwrap();
+    assert_eq!(old, 0, "the old system discovery sync schedule is gone");
 }
 
 /// Inserts one stored track and returns its client id.
@@ -461,7 +512,7 @@ async fn a_catalog_error_keeps_the_previous_entries() {
     let written = fixture
         .services
         .discovery_sync()
-        .sync_user(fixture.user_id)
+        .sync_link(fixture.user_id, discovery_id(&fixture))
         .await
         .unwrap();
 
@@ -482,8 +533,8 @@ async fn a_catalog_error_keeps_the_previous_entries() {
     );
 }
 
-/// A playlist that cannot be written does not stop the rest of that listener's
-/// playlists, and neither does it stop the next listener.
+/// A playlist that cannot be written does not stop the rest of that link's
+/// playlists.
 #[tokio::test]
 async fn a_failing_playlist_does_not_block_the_rest() {
     let fixture = Fixture::new().await;
@@ -493,35 +544,23 @@ async fn a_failing_playlist_does_not_block_the_rest() {
         .instances()
         .create(&InstanceSpec {
             slug: "working".to_owned(),
-            plugin_id: working_plugin.clone(),
+            plugin_id: working_plugin,
             display_name: "Working Service".to_owned(),
             server_config: json!({
                 "endpoint": "http://127.0.0.1:9",
-                "playlists": [{
-                    "reference": "weekly-jams",
-                    "name": "Weekly Jams",
-                    "tracks": [{ "title": "Fixture Song 1", "artists": ["Fixture Artist"] }]
-                }]
-            }),
-            host_config: Value::Null,
-        })
-        .await
-        .unwrap();
-    // A name the repository refuses, so writing this instance's playlist fails.
-    fixture
-        .services
-        .instances()
-        .create(&InstanceSpec {
-            slug: "badname".to_owned(),
-            plugin_id: working_plugin,
-            display_name: "Bad Name Service".to_owned(),
-            server_config: json!({
-                "endpoint": "http://127.0.0.1:9",
-                "playlists": [{
-                    "reference": "broken",
-                    "name": "x".repeat(400),
-                    "tracks": [{ "title": "Fixture Song 1", "artists": ["Fixture Artist"] }]
-                }]
+                "playlists": [
+                    {
+                        "reference": "weekly-jams",
+                        "name": "Weekly Jams",
+                        "tracks": [{ "title": "Fixture Song 1", "artists": ["Fixture Artist"] }]
+                    },
+                    // A name the repository refuses, so writing this playlist fails.
+                    {
+                        "reference": "broken",
+                        "name": "x".repeat(400),
+                        "tracks": [{ "title": "Fixture Song 1", "artists": ["Fixture Artist"] }]
+                    }
+                ]
             }),
             host_config: Value::Null,
         })
@@ -554,34 +593,35 @@ async fn a_failing_playlist_does_not_block_the_rest() {
     fixture
         .services
         .instances()
-        .set_layer(
-            Layer::Discovery,
-            &["working".to_owned(), "badname".to_owned()],
-        )
+        .set_layer(Layer::Discovery, &["working".to_owned()])
         .await
         .unwrap();
     fixture.services.registry().rebuild().await.unwrap();
 
-    // Both listeners link both instances; the failing playlist is one of each
-    // listener's two.
-    let (_, key) = create_listener(&fixture, "blocked").await;
-    let (_, other_key) = create_listener(&fixture, "healthy").await;
+    // Both listeners link the instance; each listener's link holds the good
+    // playlist and the refused one.
+    let (blocked_id, key) = create_listener(&fixture, "blocked").await;
+    let (healthy_id, other_key) = create_listener(&fixture, "healthy").await;
     for account in [&key, &other_key] {
         link_with(&fixture, account, "working").await;
-        link_with(&fixture, account, "badname").await;
     }
 
-    let report = fixture.services.discovery_sync().sync_all().await.unwrap();
+    let working_id = fixture
+        .services
+        .registry()
+        .instance("working")
+        .unwrap()
+        .id();
+    for account_id in [blocked_id, healthy_id] {
+        let written = fixture
+            .services
+            .discovery_sync()
+            .sync_link(account_id, working_id)
+            .await
+            .unwrap();
+        assert_eq!(written, 1, "the writable playlist was written");
+    }
 
-    assert!(
-        report.failed_users.is_empty(),
-        "a refused write is not a failed listener: {:?}",
-        report.failed_users
-    );
-    assert_eq!(
-        report.written, 2,
-        "each listener's writable playlist was written"
-    );
     let rows: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM playlists WHERE name = 'Weekly Jams' AND source_ref = 'weekly-jams'",
     )
@@ -595,6 +635,195 @@ async fn a_failing_playlist_does_not_block_the_rest() {
             .await
             .unwrap();
     assert_eq!(refused, 0, "the refused playlist was not stored");
+}
+
+/// Reads one entry out of an archive.
+fn read_entry(archive: &Path, name: &str) -> Vec<u8> {
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(archive).unwrap()).unwrap();
+    let mut buffer = Vec::new();
+    zip.by_name(name).unwrap().read_to_end(&mut buffer).unwrap();
+    buffer
+}
+
+/// Repacks the scrobble fixture after editing its manifest.
+///
+/// The component is copied unchanged, so only the manifest differs.
+fn repack_scrobble(dir: &Path, edit: impl FnOnce(&mut Value)) -> PathBuf {
+    let source = fixture_plugin(SCROBBLE_FIXTURE);
+    let mut manifest: Value =
+        serde_json::from_slice(&read_entry(&source, "manifest.json")).unwrap();
+    edit(&mut manifest);
+    let wasm = read_entry(&source, "plugin.wasm");
+    let label = manifest["version"]
+        .as_str()
+        .unwrap_or("repacked")
+        .to_owned();
+    let target = dir.join(format!("scrobble-{label}.hsplugin"));
+    let file = std::fs::File::create(&target).unwrap();
+    let mut writer = zip::ZipWriter::new(file);
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    writer.start_file("manifest.json", options).unwrap();
+    writer
+        .write_all(&serde_json::to_vec(&manifest).unwrap())
+        .unwrap();
+    writer.start_file("plugin.wasm", options).unwrap();
+    writer.write_all(&wasm).unwrap();
+    writer.finish().unwrap();
+    target
+}
+
+/// Installs a repacked scrobble fixture as the `discovery` instance.
+///
+/// # Parameters
+///
+/// - `fixture`: the running server.
+/// - `archive`: the repacked archive.
+async fn install_discovery_archive(fixture: &Fixture, archive: &Path) {
+    let registration = fixture
+        .services
+        .admin()
+        .install_archive(archive, None, PluginSource::Sideload, None)
+        .await
+        .unwrap();
+    fixture
+        .services
+        .instances()
+        .create(&InstanceSpec {
+            slug: "discovery".to_owned(),
+            plugin_id: registration.id,
+            display_name: "Weekly Jams Service".to_owned(),
+            server_config: json!({
+                "endpoint": "http://127.0.0.1:9",
+                "playlists": [{
+                    "reference": "weekly-jams",
+                    "name": "Weekly Jams",
+                    "tracks": [{ "title": "Fixture Song 1", "artists": ["Fixture Artist"] }]
+                }]
+            }),
+            host_config: Value::Null,
+        })
+        .await
+        .unwrap();
+    fixture
+        .services
+        .instances()
+        .set_layer(Layer::Discovery, &["discovery".to_owned()])
+        .await
+        .unwrap();
+    fixture.services.registry().rebuild().await.unwrap();
+}
+
+/// A discovery plugin without the generatedPlaylists section is never asked for
+/// playlists, gets no schedule, and reconcile creates no row.
+#[tokio::test]
+async fn a_discovery_plugin_without_the_section_is_never_asked() {
+    let fixture = Fixture::new().await;
+    let scratch = tempfile::tempdir().unwrap();
+    let archive = repack_scrobble(scratch.path(), |manifest| {
+        manifest
+            .as_object_mut()
+            .unwrap()
+            .remove("generatedPlaylists");
+    });
+    install_discovery_archive(&fixture, &archive).await;
+    link(&fixture).await;
+
+    let written = fixture
+        .services
+        .discovery_sync()
+        .sync_link(fixture.user_id, discovery_id(&fixture))
+        .await
+        .unwrap();
+    assert_eq!(written, 0, "a plugin without the section is never asked");
+    assert!(
+        generated_playlist(&fixture, fixture.user_id)
+            .await
+            .is_none()
+    );
+
+    let response = send(&fixture, reqwest::Method::GET, "/api/v1/me/providers", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
+    let service = body["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|provider| provider["slug"] == "discovery")
+        .expect("the discovery service is listed");
+    assert!(
+        service.get("playlistSchedule").is_none(),
+        "a service without the section has no playlistSchedule"
+    );
+
+    fixture
+        .services
+        .playlist_schedules()
+        .reconcile(hearthsound_activity::now_millis())
+        .await
+        .unwrap();
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM playlist_schedules")
+        .fetch_one(fixture.services.database().readers())
+        .await
+        .unwrap();
+    assert_eq!(
+        rows, 0,
+        "reconcile creates no row for a plugin without the section"
+    );
+}
+
+/// A plugin upgrade that drops the chosen frequency moves the schedule to the
+/// plugin's default, keeping its hour.
+#[tokio::test]
+async fn an_upgrade_that_drops_a_frequency_moves_to_the_default() {
+    let fixture = Fixture::new().await;
+    install_layers(&fixture).await;
+    link(&fixture).await;
+    wait_for_playlist(&fixture, fixture.user_id).await;
+
+    let response = send(
+        &fixture,
+        reqwest::Method::PUT,
+        "/api/v1/me/providers/discovery/playlist-schedule",
+        Some(json!({ "frequency": "hourly" })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let scratch = tempfile::tempdir().unwrap();
+    let archive = repack_scrobble(scratch.path(), |manifest| {
+        manifest["version"] = json!("0.2.0");
+        manifest["generatedPlaylists"] = json!({
+            "frequencies": ["daily", "weekly"],
+            "default": "daily",
+            "timePrecision": "hour"
+        });
+    });
+    fixture
+        .services
+        .admin()
+        .install_archive(&archive, None, PluginSource::Sideload, None)
+        .await
+        .unwrap();
+    fixture.services.registry().rebuild().await.unwrap();
+    fixture
+        .services
+        .playlist_schedules()
+        .reconcile(hearthsound_activity::now_millis())
+        .await
+        .unwrap();
+
+    let response = send(&fixture, reqwest::Method::GET, "/api/v1/me/providers", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
+    let service = body["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|provider| provider["slug"] == "discovery")
+        .expect("the discovery service is listed");
+    assert_eq!(service["playlistSchedule"]["frequency"], "daily");
+    assert_eq!(service["playlistSchedule"]["time"], "04:00");
 }
 
 /// Creates a listener that may not acquire and returns its id and API key.

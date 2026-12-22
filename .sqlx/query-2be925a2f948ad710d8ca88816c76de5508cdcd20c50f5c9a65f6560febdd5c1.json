@@ -1,0 +1,74 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT frequency, hour, minute, precision, chosen FROM playlist_schedules WHERE instance_id = ? AND user_id = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "frequency",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "playlist_schedules",
+            "name": "frequency"
+          }
+        }
+      },
+      {
+        "name": "hour",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "playlist_schedules",
+            "name": "hour"
+          }
+        }
+      },
+      {
+        "name": "minute",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "playlist_schedules",
+            "name": "minute"
+          }
+        }
+      },
+      {
+        "name": "precision",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "playlist_schedules",
+            "name": "precision"
+          }
+        }
+      },
+      {
+        "name": "chosen",
+        "ordinal": 4,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "playlist_schedules",
+            "name": "chosen"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "2be925a2f948ad710d8ca88816c76de5508cdcd20c50f5c9a65f6560febdd5c1"
+}

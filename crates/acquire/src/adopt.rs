@@ -45,6 +45,14 @@ pub const SAVE_REASON: &str = "save";
 /// The reason an acquisition started by a playlist addition records.
 pub const PLAYLIST_REASON: &str = "playlist";
 
+/// The reason an acquisition started by a scheduled generated-playlist refresh
+/// records.
+///
+/// It is neither `save` nor `playlist`, so the imported file stays in managed
+/// storage instead of the owner's save folder, and the unpinned track lands in
+/// the cache storage class.
+pub const GENERATED_PLAYLIST_REASON: &str = "generated-playlist";
+
 /// What adopting a set of items asked of the acquisition layer.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AdoptionReport {
@@ -180,6 +188,48 @@ pub async fn acquire_playlist_adds(
         report.count(&outcome);
     }
     log_report("a playlist addition", user, &report);
+    Ok(report)
+}
+
+/// Acquires the missing tracks of a generated playlist the server just wrote.
+///
+/// Every track is requested at [`Priority::Background`] on the owner's behalf:
+/// a stored track answers "already available", a track already being acquired
+/// is joined rather than requested twice, and the owner's daily quota applies
+/// through the requester. The caller has already checked the owner's
+/// `can_acquire` permission.
+///
+/// # Parameters
+///
+/// - `orchestrator`: the acquisition orchestrator.
+/// - `user`: the playlist's owner, recorded as the requester.
+/// - `tracks`: the stored tracks of the written playlist.
+///
+/// # Returns
+///
+/// What the requests led to.
+///
+/// # Errors
+///
+/// Returns [`AcquireError`] when a request cannot be read or written; the
+/// requests made before it stand.
+pub async fn acquire_generated_playlist(
+    orchestrator: &AcquisitionOrchestrator,
+    user: Uuid,
+    tracks: &[EntityId],
+) -> Result<AdoptionReport, AcquireError> {
+    let mut report = AdoptionReport::default();
+    for track in tracks {
+        let outcome = orchestrator
+            .request(
+                AcquireRequest::new(*track, Priority::Background, GENERATED_PLAYLIST_REASON)
+                    .with_requested_by(Some(user))
+                    .with_can_acquire(true),
+            )
+            .await?;
+        report.count(&outcome);
+    }
+    log_report("a generated playlist", user, &report);
     Ok(report)
 }
 

@@ -1,0 +1,86 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT user_id, frequency, hour, minute, precision, chosen FROM playlist_schedules WHERE instance_id = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "user_id",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "playlist_schedules",
+            "name": "user_id"
+          }
+        }
+      },
+      {
+        "name": "frequency",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "playlist_schedules",
+            "name": "frequency"
+          }
+        }
+      },
+      {
+        "name": "hour",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "playlist_schedules",
+            "name": "hour"
+          }
+        }
+      },
+      {
+        "name": "minute",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "playlist_schedules",
+            "name": "minute"
+          }
+        }
+      },
+      {
+        "name": "precision",
+        "ordinal": 4,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "playlist_schedules",
+            "name": "precision"
+          }
+        }
+      },
+      {
+        "name": "chosen",
+        "ordinal": 5,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "playlist_schedules",
+            "name": "chosen"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "f6478e6689849c4ed51ca5021118d849f3daca824421af2f40f5baf3f56bc4c5"
+}

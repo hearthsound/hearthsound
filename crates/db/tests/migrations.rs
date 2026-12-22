@@ -1,12 +1,21 @@
 //! Integration tests for opening and migrating a database file.
 //!
 //! The baseline replaced every migration of the releases before v0.1.7, so a
-//! fresh file migrates to version 1 in one step and a file stamped by an older
-//! release is refused with a message that says what to do.
+//! fresh file migrates through every bundled migration in one pass and a file
+//! stamped by an older release is refused with a message that says what to do.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use hearthsound_db::{Database, DbError, MIGRATOR};
+
+/// The newest bundled migration version.
+fn latest_version() -> i64 {
+    MIGRATOR
+        .iter()
+        .map(|migration| migration.version)
+        .max()
+        .unwrap()
+}
 
 /// Opens a database in a fresh temporary directory.
 async fn fresh(dir: &std::path::Path) -> Database {
@@ -14,7 +23,7 @@ async fn fresh(dir: &std::path::Path) -> Database {
 }
 
 #[tokio::test]
-async fn a_fresh_database_migrates_to_the_baseline() {
+async fn a_fresh_database_migrates_to_the_latest() {
     let dir = tempfile::tempdir().unwrap();
     let database = fresh(dir.path()).await;
     let outcome = database
@@ -22,9 +31,10 @@ async fn a_fresh_database_migrates_to_the_baseline() {
         .await
         .unwrap();
 
+    let latest = latest_version();
     assert_eq!(outcome.from, 0);
-    assert_eq!(outcome.to, 1);
-    assert_eq!(database.migration_version().await.unwrap(), 1);
+    assert_eq!(outcome.to, latest);
+    assert_eq!(database.migration_version().await.unwrap(), latest);
     assert!(
         outcome.backup.is_none(),
         "a fresh file holds nothing to back up"
@@ -44,8 +54,9 @@ async fn migrating_a_current_database_changes_nothing() {
         .await
         .unwrap();
 
-    assert_eq!(again.from, 1);
-    assert_eq!(again.to, 1);
+    let latest = latest_version();
+    assert_eq!(again.from, latest);
+    assert_eq!(again.to, latest);
     assert!(again.backup.is_none());
 }
 

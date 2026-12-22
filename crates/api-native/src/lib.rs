@@ -30,7 +30,7 @@
 //! | `GET`/`POST /api/v1/me/app-passwords`, `DELETE /api/v1/me/app-passwords/{id}` | any user, own app passwords |
 //! | `GET`/`PATCH /api/v1/me/settings` | any user, own overrides |
 //! | `GET /api/v1/me/folders` | any user, the scanned folders they own |
-//! | `GET /api/v1/me/providers`, `PUT /api/v1/me/providers/{slug}/config`, `POST`/`DELETE /api/v1/me/providers/{slug}/link`, `GET /api/v1/me/providers/{slug}/link/callback` | any user, own links |
+//! | `GET /api/v1/me/providers`, `PUT /api/v1/me/providers/{slug}/config`, `PUT /api/v1/me/providers/{slug}/playlist-schedule`, `POST`/`DELETE /api/v1/me/providers/{slug}/link`, `GET /api/v1/me/providers/{slug}/link/callback` | any user, own links |
 //! | `PUT /api/v1/playlists/{id}/order` | any user, own playlist |
 //! | `POST /api/v1/playlists/{id}/tracks` | any user, own playlist |
 //! | `GET`/`POST /api/v1/admin/users`, `GET`/`PATCH /api/v1/admin/users/{id}` | administrators |
@@ -159,6 +159,7 @@ fn api_router() -> OpenApiRouter<NativeState> {
         .routes(routes!(routes::me::list_my_folders))
         .routes(routes!(routes::me_providers::list_provider_links))
         .routes(routes!(routes::me_providers::put_provider_config))
+        .routes(routes!(routes::me_providers::put_playlist_schedule))
         .routes(routes!(
             routes::me_providers::start_provider_link,
             routes::me_providers::delete_provider_link

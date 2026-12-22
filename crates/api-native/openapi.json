@@ -3744,6 +3744,77 @@
         ]
       }
     },
+    "/api/v1/me/providers/{slug}/playlist-schedule": {
+      "put": {
+        "tags": [
+          "me"
+        ],
+        "summary": "Sets the caller's generated-playlist refresh schedule for a linked service.",
+        "description": "The frequency must be one the service's plugin allows; a non-hourly\nfrequency needs a valid server-local `HH:MM` time, whose minute must be\n`00` for an hour-precision service (the server draws a random minute). An\nhourly schedule ignores `time`. The listing's `playlistSchedule` reflects\nthe saved choice.\n\n# Errors\n\nAnswers `not-found` for an unknown or non-linkable slug or a caller that has\nnot linked the service (or a service whose plugin declares no generated\nplaylists), and `frequency-not-allowed`, `time-required`, `invalid-time` or\n`minute-not-allowed` when the choice cannot be used. Answers `internal` when\nthe schedule cannot be saved.",
+        "operationId": "put_playlist_schedule",
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "description": "The provider instance slug",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PlaylistScheduleUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The stored link with its playlist schedule",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProviderLink"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such service, no playlist schedule, or not linked",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The frequency or time cannot be used",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ]
+      }
+    },
     "/api/v1/me/settings": {
       "get": {
         "tags": [
@@ -6078,6 +6149,60 @@
           }
         }
       },
+      "PlaylistScheduleUpdate": {
+        "type": "object",
+        "description": "A listener's choice for a service's playlist refresh schedule.",
+        "required": [
+          "frequency"
+        ],
+        "properties": {
+          "frequency": {
+            "$ref": "#/components/schemas/ScheduleFrequency",
+            "description": "The chosen frequency."
+          },
+          "time": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The server-local `HH:MM` time; ignored for hourly."
+          }
+        },
+        "additionalProperties": false
+      },
+      "PlaylistScheduleView": {
+        "type": "object",
+        "description": "One linked service's generated-playlist refresh schedule.",
+        "required": [
+          "frequency",
+          "allowedFrequencies",
+          "timePrecision"
+        ],
+        "properties": {
+          "allowedFrequencies": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ScheduleFrequency"
+            },
+            "description": "The frequencies the plugin allows, in canonical order."
+          },
+          "frequency": {
+            "$ref": "#/components/schemas/ScheduleFrequency",
+            "description": "The chosen frequency."
+          },
+          "time": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The server-local time as `HH:MM`, or `null` for hourly. For an\nhour-precision service the minute is `00`."
+          },
+          "timePrecision": {
+            "$ref": "#/components/schemas/ScheduleTimePrecision",
+            "description": "How precisely a listener picks the time."
+          }
+        }
+      },
       "PluginList": {
         "type": "object",
         "description": "Every installed plugin.",
@@ -6314,6 +6439,17 @@
             "format": "int32",
             "description": "Scrobbles waiting to be delivered.",
             "minimum": 0
+          },
+          "playlistSchedule": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PlaylistScheduleView",
+                "description": "The generated-playlist refresh schedule; present only on a linked\nservice whose plugin declares generated playlists."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "pluginId": {
             "type": "string",
@@ -6825,6 +6961,25 @@
             "description": "The queued job's id."
           }
         }
+      },
+      "ScheduleFrequency": {
+        "type": "string",
+        "description": "A frequency a listener may choose for generated-playlist refreshes.",
+        "enum": [
+          "hourly",
+          "daily",
+          "weekly",
+          "monthly",
+          "yearly"
+        ]
+      },
+      "ScheduleTimePrecision": {
+        "type": "string",
+        "description": "How precisely a listener picks a generated-playlist refresh time.",
+        "enum": [
+          "minute",
+          "hour"
+        ]
       },
       "SearchView": {
         "type": "object",
@@ -7360,7 +7515,7 @@
         "properties": {
           "code": {
             "type": "string",
-            "description": "A stable code: `no-compatible-version` or `no-such-version`."
+            "description": "A stable code: `no-compatible-version`, `no-such-version` or\n`requires-newer-server`."
           },
           "detail": {
             "type": "string",
