@@ -56,7 +56,7 @@ license-file = ["../../LICENSE", "0"]
 extended-description = "Hearthsound is a self-hostable music server written in Rust. It serves your own music library and is designed to play any song on demand: when you search for a song that is not on the server yet, Hearthsound fetches it through a plugin you choose, then plays it and keeps it. Search, metadata, artwork, downloading, scrobbling and other integrations are all plugins, so you decide which outside services your server talks to. Hearthsound speaks the Subsonic and OpenSubsonic APIs, so existing Subsonic clients can connect to it, and includes a first-party web client."
 section = "sound"
 priority = "optional"
-depends = "ffmpeg, systemd | systemd-standalone-sysusers"
+depends = "ffmpeg, ca-certificates, systemd | systemd-standalone-sysusers, systemd | systemd-standalone-tmpfiles"
 assets = [
     ["target/release/hearthsound", "usr/bin/", "755"],
     ["../../packaging/hearthsound.toml", "etc/hearthsound/hearthsound.toml", "640"],
@@ -72,9 +72,11 @@ assets = [
     { source = "../../packaging/hearthsound.service", dest = "/usr/lib/systemd/system/hearthsound.service", mode = "644" },
     { source = "../../packaging/hearthsound.toml", dest = "/etc/hearthsound/hearthsound.toml", mode = "640", config = "noreplace" },
     { source = "../../packaging/hearthsound.sysusers", dest = "/usr/lib/sysusers.d/hearthsound.conf", mode = "644" },
+    { source = "../../packaging/hearthsound.tmpfile", dest = "/usr/lib/tmpfiles.d/hearthsound.conf", mode = "644" },
 ]
-post_install_script = "systemd-sysusers hearthsound.conf && chgrp hearthsound /etc/hearthsound/hearthsound.toml"
+post_install_script = "systemd-sysusers hearthsound.conf && systemd-tmpfiles --create hearthsound.conf && chgrp hearthsound /etc/hearthsound/hearthsound.toml"
 
 [package.metadata.generate-rpm.requires]
 "/usr/bin/ffmpeg" = "*"
 "/usr/bin/ffprobe" = "*"
+"ca-certificates" = "*"

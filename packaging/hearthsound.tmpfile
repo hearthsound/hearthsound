@@ -1,0 +1,4 @@
+# Creates the server's state directory at install time, owned by the service
+# account, so it exists before systemd first starts the unit (which also
+# manages it through StateDirectory=) and when the server is run by hand.
+d /var/lib/hearthsound 0755 hearthsound hearthsound -
