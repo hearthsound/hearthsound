@@ -165,7 +165,7 @@ impl SearchService {
         let budget = std::time::Duration::from_millis(
             settings
                 .get(keys::SEARCH_CATALOG_TIMEOUT_MS)
-                .unwrap_or(4000)
+                .unwrap_or(10_000)
                 .clamp(250, 30_000) as u64,
         );
         let instances: Vec<_> = self

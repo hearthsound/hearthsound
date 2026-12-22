@@ -1043,7 +1043,7 @@ impl SettingsRegistry {
                         min: 1,
                         max: 60_000,
                     },
-                    SettingValue::Integer(2_500),
+                    SettingValue::Integer(10_000),
                     "Catalog fan-out deadline in milliseconds",
                 ),
                 def(

@@ -64,6 +64,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `search.catalog.timeout_ms` defaults to 10000 ms (was 2500), so a catalog layer with only MusicBrainz has time to answer when the MusicBrainz API is slow.
 - The official plugin index is served at `https://plugins.hearthsound.app/v1/index.json`; the old `hearthsound.github.io/plugins` URL redirects there.
 - The `hearthsound` binary uses mimalloc as its global allocator: release builds link musl, whose allocator is slow, and mimalloc is faster and kinder to the process's memory map.
 - A page read never waits for the indexer: a view and a cover answer with what is stored, queue the walk at the front of the queue, and are re-read when `entity.updated` lands. `index.view_timeout_ms` is gone with the inline walk it bounded, and an image request no longer walks a provider on the request path.
