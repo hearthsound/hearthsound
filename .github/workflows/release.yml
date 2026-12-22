@@ -128,7 +128,7 @@ jobs:
             echo "$HOME/.cargo/bin" >> $GITHUB_PATH
           fi
       - name: "Install Rust target"
-        run: "rustup target add ${{ matrix.targets }}"
+        run: "rustup target add ${{ join(matrix.targets, ' ') }}"
       - name: "Fetch embedded web client"
         run: "cargo xtask fetch-web-client"
       - name: "Fetch bundled plugins"
