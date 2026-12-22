@@ -607,16 +607,27 @@ async fn saving_a_catalog_track_downloads_it_into_the_owners_folder() {
     assert_eq!(response.status(), StatusCode::OK);
     assert!(response.text().await.unwrap().contains("\"status\":\"ok\""));
 
-    let mut saved = Vec::new();
-    for _ in 0..200 {
-        saved = audio_files(&folder.path);
-        if !saved.is_empty() {
-            break;
+    // The import places the file before it commits the file's row, so the row
+    // is what proves the import finished; waiting on the file alone raced the
+    // commit.
+    let database = fixture.services.database().clone();
+    let folder_id = folder.id;
+    crate::on_demand::eventual(|| {
+        let database = database.clone();
+        async move {
+            let stored: Option<String> = sqlx::query_scalar(
+                "SELECT storage FROM media_files WHERE storage = 'folder' AND folder_id = ?",
+            )
+            .bind(folder_id.as_bytes().as_slice())
+            .fetch_optional(database.readers())
+            .await
+            .unwrap();
+            stored.is_some()
         }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
+    })
+    .await;
     assert_eq!(
-        saved.len(),
+        audio_files(&folder.path).len(),
         1,
         "the download is imported straight into the owner's folder"
     );
@@ -628,14 +639,6 @@ async fn saving_a_catalog_track_downloads_it_into_the_owners_folder() {
         audio_files(cache).is_empty(),
         "no managed copy is kept beside it"
     );
-    let stored: String = sqlx::query_scalar(
-        "SELECT storage FROM media_files WHERE storage = 'folder' AND folder_id = ?",
-    )
-    .bind(folder.id.as_bytes().as_slice())
-    .fetch_one(fixture.services.database().readers())
-    .await
-    .unwrap();
-    assert_eq!(stored, "folder");
     fixture.stop().await;
 }
 
