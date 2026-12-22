@@ -349,6 +349,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The server no longer holds about 500 MB more memory after installing or
+  upgrading a plugin. Compiling a plugin component now runs on one thread: the
+  compiler's thread pool kept that memory reserved for as long as the server
+  ran. An install takes a fraction of a second longer, and an installed plugin
+  still loads from its precompiled artifact.
 - A scan no longer fails with `UNIQUE constraint failed:
   index_queue.entity_kind, index_queue.entity_id` when it merges two entities
   that are both queued: the survivor's queue row keeps the deeper depth and the
