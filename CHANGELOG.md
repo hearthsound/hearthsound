@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-21
+
 ### Added
 
 - Every artist, album and track the server sees is one row with one id: a search hit, a discography entry, a tracklist row, a discovery suggestion, a download and a scanned file all resolve to the same entity, and every provider's identifier for it is stored in `external_ids`. Two rows that turn out to be one item are merged into the older one, and the merged-away id keeps resolving, so a client that holds it is never answered with an error.
@@ -64,6 +66,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Databases created by v0.1.6 or earlier cannot be upgraded: the server refuses them at startup and asks for a fresh data directory (move the old one aside). From v0.1.7 on, every release upgrades the previous one in place.
 - `search.catalog.timeout_ms` defaults to 10000 ms (was 2500), so a catalog layer with only MusicBrainz has time to answer when the MusicBrainz API is slow.
 - The official plugin index is served at `https://plugins.hearthsound.app/v1/index.json`; the old `hearthsound.github.io/plugins` URL redirects there.
 - The `hearthsound` binary uses mimalloc as its global allocator: release builds link musl, whose allocator is slow, and mimalloc is faster and kinder to the process's memory map.
