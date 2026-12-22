@@ -2,18 +2,17 @@
 //!
 //! Every test builds a server over a temporary data directory, serves the plugin
 //! index and the archive it publishes from a mock HTTP server, and installs the
-//! plugin the way a client does: through `POST /api/v1/admin/plugins`, through
-//! the command line's `plugins` command, or through the multipart upload route.
-//! Installing records the permissions the manifest requests and enables the
-//! plugin, so the whole path from an index to a plugin the provider registry
-//! serves is walked once from the API and once from the command line. The suite makes no network
-//! request: every index document and every archive download points at the mock.
+//! plugin the way a client does: through `POST /api/v1/admin/plugins` or through
+//! the multipart upload route. Installing records the permissions the manifest
+//! requests and enables the plugin, so the whole path from an index to a plugin
+//! the provider registry serves is walked from the API. The command line's side
+//! of the same install is tested in the `hearthsound` package, which builds that
+//! binary. The suite makes no network request: every index document and every
+//! archive download points at the mock.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::LazyLock;
+use std::path::Path;
 
 use hearthsound_core::Layer;
 use hearthsound_test_support::{
@@ -118,19 +117,6 @@ fn hex(bytes: &[u8]) -> String {
 /// - `fixture`: the running server.
 fn plugins_dir(fixture: &Fixture) -> &Path {
     fixture.services.plugins().plugins_dir()
-}
-
-/// Returns the config file the fixture's server was built from.
-///
-/// A command line process is pointed at this file, which is what makes it work
-/// on the same data directory, database and plugin tree as the running server.
-///
-/// # Parameters
-///
-/// - `fixture`: the running server.
-fn config_path(fixture: &Fixture) -> PathBuf {
-    let data = fixture.database_path().parent().unwrap();
-    data.parent().unwrap().join("hearthsound.toml")
 }
 
 /// Serves one 200 response with a binary body.
@@ -400,109 +386,6 @@ async fn inspect(fixture: &Fixture, bytes: &[u8]) -> reqwest::Response {
     multipart_upload(fixture, "inspect", bytes).await
 }
 
-/// Returns the cargo arguments that build the command line binary.
-///
-/// The profile is the one this test binary was built with, so the build reuses
-/// the dependency graph the test run already compiled instead of rebuilding it
-/// under another profile.
-fn cargo_arguments() -> Vec<String> {
-    let profile = std::env::current_exe()
-        .ok()
-        .and_then(|path| {
-            path.parent()
-                .and_then(|dir| dir.parent())
-                .map(Path::to_owned)
-        })
-        .and_then(|dir| {
-            dir.file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-        })
-        .unwrap_or_else(|| "debug".to_owned());
-    let mut arguments = vec![
-        "build".to_owned(),
-        "-p".to_owned(),
-        "hearthsound".to_owned(),
-        "--message-format=json".to_owned(),
-    ];
-    match profile.as_str() {
-        // A test run's binaries are built with the test profile, which writes
-        // beside the development profile's artifacts.
-        "debug" => arguments.extend(["--profile".to_owned(), "test".to_owned()]),
-        "release" => arguments.push("--release".to_owned()),
-        other => arguments.extend(["--profile".to_owned(), other.to_owned()]),
-    }
-    arguments
-}
-
-/// Returns the built command line binary.
-///
-/// This package does not depend on the command line crate, so a test run of this
-/// suite does not build it. The binary is built once per test process, which is
-/// what lets a test drive the real command against the running server's data
-/// directory.
-///
-/// # Panics
-///
-/// Panics when the binary cannot be built or cargo reports no binary for it.
-fn cli_binary() -> &'static Path {
-    static BINARY: LazyLock<PathBuf> = LazyLock::new(|| {
-        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
-        let output = Command::new(cargo)
-            .args(cargo_arguments())
-            .output()
-            .expect("cargo could not be run");
-        assert!(
-            output.status.success(),
-            "the command line could not be built:\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .find_map(|message| {
-                let artifact = message["reason"] == "compiler-artifact"
-                    && message["target"]["name"] == "hearthsound";
-                match message["executable"].as_str() {
-                    Some(executable) if artifact => Some(PathBuf::from(executable)),
-                    _ => None,
-                }
-            })
-            .expect("cargo reported no command line binary")
-    });
-    &BINARY
-}
-
-/// Runs one command against the fixture's data directory and returns its
-/// standard output.
-///
-/// # Parameters
-///
-/// - `fixture`: the running server whose data directory the command works on.
-/// - `args`: the arguments after the global `--config`.
-///
-/// # Panics
-///
-/// Panics when the command fails.
-fn run_cli(fixture: &Fixture, args: &[&str]) -> String {
-    let config = config_path(fixture);
-    let output = Command::new(cli_binary())
-        .arg("--config")
-        .arg(&config)
-        .args(args)
-        .env_clear()
-        .env("HOME", config.parent().unwrap())
-        .output()
-        .expect("the command line could not be run");
-    assert!(
-        output.status.success(),
-        "`hearthsound {}` failed with {:?}:\n{}",
-        args.join(" "),
-        output.status.code(),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8_lossy(&output.stdout).into_owned()
-}
-
 /// An index URL installs a plugin over the API, which enables it.
 ///
 /// The plugin is installed with the permissions its manifest requests and
@@ -579,98 +462,6 @@ async fn an_index_url_installs_over_the_api_and_is_enabled() {
         "{refused}"
     );
     assert!(served(&fixture, Layer::Metadata).is_empty());
-
-    configure_metadata(&fixture, "meta").await;
-    assert_eq!(served(&fixture, Layer::Metadata), vec!["meta".to_owned()]);
-}
-
-/// The command line installs a plugin from an index URL, and it is enabled.
-///
-/// The command writes the rows and the files of the running server's data
-/// directory directly, which is the other side of the platform the API's own
-/// install walks.
-#[tokio::test]
-async fn an_index_url_installs_over_the_command_line_and_is_enabled() {
-    let fixture = Fixture::new().await;
-    let server = MockServer::start().await;
-    let (archive, bytes) = serve_archive(&server).await;
-    let index = index_document(&archive, &hex(&Sha256::digest(&bytes)), bytes.len() as u64);
-    let index_url = serve_index(&server, &index, None).await;
-
-    // The listing names the fixture's version, its layers, its source, and
-    // that nothing is installed yet.
-    let listed = run_cli(
-        &fixture,
-        &[
-            "plugins",
-            "available",
-            "--source",
-            "url",
-            "--url",
-            &index_url,
-        ],
-    );
-    assert!(
-        listed.contains(&format!("{PLUGIN_ID} {VERSION} (metadata)")),
-        "{listed}"
-    );
-    assert!(
-        listed.contains(&format!("  source: {index_url}")),
-        "{listed}"
-    );
-    assert!(listed.contains("(unverified)"), "{listed}");
-    assert!(listed.contains("  not installed"), "{listed}");
-
-    let installed = run_cli(
-        &fixture,
-        &[
-            "plugins",
-            "install",
-            "--source",
-            "url",
-            PLUGIN_ID,
-            "--url",
-            &index_url,
-            "--version",
-            VERSION,
-        ],
-    );
-    assert!(
-        installed.contains(&format!("installed {PLUGIN_ID} {VERSION} (repository)")),
-        "{installed}"
-    );
-    assert!(installed.contains("api: "), "{installed}");
-    assert!(installed.contains("provides: metadata"), "{installed}");
-    assert!(installed.contains("state: enabled"), "{installed}");
-    assert!(!installed.contains("approve it with"), "{installed}");
-
-    let listed = run_cli(
-        &fixture,
-        &[
-            "plugins",
-            "available",
-            "--source",
-            "url",
-            "--url",
-            &index_url,
-        ],
-    );
-    assert!(listed.contains("  installed"), "{listed}");
-
-    // The running server reads the row the command wrote.
-    let installed = json(
-        admin(
-            &fixture,
-            reqwest::Method::GET,
-            &format!("/api/v1/admin/plugins/{PLUGIN_ID}"),
-            None,
-        )
-        .await,
-    )
-    .await;
-    assert_eq!(installed["state"], "enabled");
-    assert_eq!(installed["enabled"], true);
-    assert_eq!(installed["source"], "repository");
 
     configure_metadata(&fixture, "meta").await;
     assert_eq!(served(&fixture, Layer::Metadata), vec!["meta".to_owned()]);

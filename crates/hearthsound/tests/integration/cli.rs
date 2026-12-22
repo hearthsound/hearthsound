@@ -14,7 +14,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+use hearthsound_core::Layer;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tempfile::TempDir;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 /// A temporary data directory with a configuration file.
 pub struct Sandbox {
@@ -911,6 +916,194 @@ fn plugins_install_reports_a_plugin_that_requests_no_permissions() {
         "{listed}"
     );
     assert!(listed.contains("  requests no permissions"), "{listed}");
+}
+
+/// The id of the metadata fixture the index publishes.
+const METADATA_ID: &str = "com.example.metadata-fixture";
+
+/// Builds an unsigned index that publishes the metadata fixture.
+///
+/// # Parameters
+///
+/// - `archive_url`: the URL the archive is served at.
+/// - `archive`: the archive's bytes, which the index declares the size and the
+///   SHA-256 digest of.
+fn metadata_index(archive_url: &str, archive: &[u8]) -> String {
+    let sha256: String = Sha256::digest(archive)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    json!({
+        "formatVersion": 1,
+        "name": "Test index",
+        "generatedAt": "2026-01-01T00:00:00Z",
+        "plugins": [{
+            "id": METADATA_ID,
+            "name": "Metadata fixture",
+            "description": "A metadata plugin.",
+            "provides": ["metadata"],
+            "homepage": "https://example.com/metadata",
+            "license": "MIT",
+            "official": false,
+            "versions": [{
+                "version": "0.1.0",
+                "api": "hearthsound:plugin@0.5.0",
+                "url": archive_url,
+                "sha256": sha256,
+                "size": archive.len(),
+                "publishedAt": "2026-01-01T00:00:00Z",
+                "changelog": "A release.",
+                "permissions": { "http": { "hosts": ["api.example.com"] } },
+            }],
+        }],
+    })
+    .to_string()
+}
+
+/// Sends one administrative request to an in-process server and returns its
+/// status with its JSON body.
+///
+/// # Parameters
+///
+/// - `request`: the request, without credentials.
+/// - `key`: the administrator's API key.
+async fn admin_json(request: reqwest::RequestBuilder, key: &str) -> (reqwest::StatusCode, Value) {
+    let response = request.bearer_auth(key).send().await.unwrap();
+    let status = response.status();
+    let body = serde_json::from_str(&response.text().await.unwrap()).unwrap();
+    (status, body)
+}
+
+/// `plugins install --source url` installs from an index and enables the plugin.
+///
+/// The command writes the rows and the files of a running server's data
+/// directory directly; the server reads the row it wrote and serves an instance
+/// configured from the plugin without a restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_index_url_installs_over_the_command_line_and_is_enabled() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let sandbox = Sandbox::new("");
+    succeeded(&sandbox.run_with_stdin(
+        &["admin", "create-user", "--admin", "--password-stdin"],
+        "hunter22\n",
+    ));
+    let created = succeeded(&sandbox.run(&[
+        "admin",
+        "create-api-key",
+        "--user",
+        "admin",
+        "--name",
+        "test",
+    ]));
+    let key = created
+        .lines()
+        .find(|line| line.starts_with("hs_"))
+        .unwrap_or_else(|| panic!("no API key in: {created}"));
+
+    let mock = MockServer::start().await;
+    let archive = std::fs::read(hearthsound_test_support::fixture_plugin(
+        hearthsound_test_support::METADATA_FIXTURE,
+    ))
+    .unwrap();
+    let archive_url = format!("{}/download/metadata.hsplugin", mock.uri());
+    Mock::given(method("GET"))
+        .and(path("/download/metadata.hsplugin"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(archive.clone()))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/index.json"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string(metadata_index(&archive_url, &archive)),
+        )
+        .mount(&mock)
+        .await;
+    let index_url = format!("{}/v1/index.json", mock.uri());
+    let (server, port) = serve_in_process(&sandbox).await;
+
+    // The listing names the fixture's version, its layers, its source, and
+    // that nothing is installed yet.
+    let available = [
+        "plugins",
+        "available",
+        "--source",
+        "url",
+        "--url",
+        &index_url,
+    ];
+    let listed = succeeded(&sandbox.run(&available));
+    assert!(
+        listed.contains(&format!("{METADATA_ID} 0.1.0 (metadata)")),
+        "{listed}"
+    );
+    assert!(
+        listed.contains(&format!("  source: {index_url}")),
+        "{listed}"
+    );
+    assert!(listed.contains("(unverified)"), "{listed}");
+    assert!(listed.contains("  not installed"), "{listed}");
+
+    let installed = succeeded(&sandbox.run(&[
+        "plugins",
+        "install",
+        "--source",
+        "url",
+        METADATA_ID,
+        "--url",
+        &index_url,
+        "--version",
+        "0.1.0",
+    ]));
+    assert!(
+        installed.contains(&format!("installed {METADATA_ID} 0.1.0 (repository)")),
+        "{installed}"
+    );
+    assert!(installed.contains("api: "), "{installed}");
+    assert!(installed.contains("provides: metadata"), "{installed}");
+    assert!(installed.contains("state: enabled"), "{installed}");
+    assert!(!installed.contains("approve it with"), "{installed}");
+
+    let listed = succeeded(&sandbox.run(&available));
+    assert!(listed.contains("  installed"), "{listed}");
+
+    // The running server reads the row the command wrote.
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{port}/api/v1/admin");
+    let (status, plugin) =
+        admin_json(client.get(format!("{base}/plugins/{METADATA_ID}")), key).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{plugin}");
+    assert_eq!(plugin["state"], "enabled");
+    assert_eq!(plugin["enabled"], true);
+    assert_eq!(plugin["source"], "repository");
+
+    let (status, instance) = admin_json(
+        client
+            .post(format!("{base}/providers"))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(json!({ "slug": "meta", "pluginId": METADATA_ID }).to_string()),
+        key,
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::CREATED, "{instance}");
+    // The mandatory MusicBrainz instance the server bundles stays in the layer.
+    let (status, layers) = admin_json(
+        client
+            .put(format!("{base}/layers/metadata"))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(json!(["meta", "musicbrainz"]).to_string()),
+        key,
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{layers}");
+    let served: Vec<String> = server
+        .services()
+        .registry()
+        .layers(Layer::Metadata)
+        .iter()
+        .map(|instance| instance.slug().to_string())
+        .collect();
+    assert_eq!(served, vec!["meta".to_owned(), "musicbrainz".to_owned()]);
+    server.shutdown().await.unwrap();
 }
 
 /// A newer version that asks for more waits, and declining it clears the wait.
