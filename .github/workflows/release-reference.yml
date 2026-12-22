@@ -35,6 +35,16 @@ jobs:
     name: reference documents
     runs-on: ubuntu-24.04
     steps:
+      # The generated release workflow titles the release with the changelog
+      # heading, which carries the date. GitHub shows the date under the title,
+      # so retitle it with the plain version. This workflow is hand-written and
+      # runs post-announce, after the release exists.
+      - name: Title the release by its version
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --title "${TAG#v}"
+
       - name: Checkout
         uses: actions/checkout@v6
         with:
