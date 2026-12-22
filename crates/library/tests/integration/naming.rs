@@ -11,7 +11,7 @@ use hearthsound_library::naming::{
 };
 
 const DEFAULT_TEMPLATE: &str =
-    "{album_artist}/{album}[ ({year})]/{disc_prefix}{track:02} - {title}.{ext}";
+    "{album_artist}/{album}[ ({year})]/{disc_prefix}[{track:02} - ]{title}.{ext}";
 
 /// Renders `template` with `context`.
 fn render(template: &str, context: &NamingContext<'_>) -> Result<PathBuf, NamingError> {
@@ -37,6 +37,19 @@ fn the_default_template_renders_the_documented_path() {
     assert_eq!(
         render(DEFAULT_TEMPLATE, &context()).unwrap(),
         Path::new("Energy 52/Cafe del Mar (1993)/01 - Cafe del Mar.flac")
+    );
+}
+
+#[test]
+fn the_default_template_drops_the_track_prefix_when_the_number_is_unknown() {
+    let context = NamingContext {
+        track_number: None,
+        ..context()
+    };
+    assert_eq!(
+        render(DEFAULT_TEMPLATE, &context).unwrap(),
+        Path::new("Energy 52/Cafe del Mar (1993)/Cafe del Mar.flac"),
+        "an unknown track number must not leave a leading separator"
     );
 }
 

@@ -613,7 +613,7 @@ pub mod keys {
 
 /// The default import path template.
 const DEFAULT_NAMING_TEMPLATE: &str =
-    "{album_artist}/{album}[ ({year})]/{disc_prefix}{track:02} - {title}.{ext}";
+    "{album_artist}/{album}[ ({year})]/{disc_prefix}[{track:02} - ]{title}.{ext}";
 
 /// Bytes in a gibibyte, used to spell out size defaults.
 const GIB: i64 = 1024 * 1024 * 1024;

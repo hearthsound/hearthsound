@@ -16,6 +16,11 @@
 //!   what turns `{album}[ ({year})]` into `Album` rather than `Album ()` for a
 //!   release with no known year.
 //!
+//! The default template is
+//! `{album_artist}/{album}[ ({year})]/{disc_prefix}[{track:02} - ]{title}.{ext}`.
+//! The year and the track prefix are optional groups, so a track with no number
+//! renders `Album/Title.flac` rather than `Album/ - Title.flac`.
+//!
 //! Every rendered component is sanitized for a filesystem: `/ \ : * ? " < > |`
 //! and control characters become `_`, trailing dots and spaces are trimmed, the
 //! component is capped at 200 bytes without splitting a UTF-8 sequence, and a
@@ -29,7 +34,7 @@
 //! use hearthsound_library::naming::{NamingContext, NamingTemplate};
 //!
 //! let template = NamingTemplate::parse(
-//!     "{album_artist}/{album}[ ({year})]/{disc_prefix}{track:02} - {title}.{ext}",
+//!     "{album_artist}/{album}[ ({year})]/{disc_prefix}[{track:02} - ]{title}.{ext}",
 //! )
 //! .unwrap();
 //! let context = NamingContext {
@@ -216,7 +221,7 @@ impl NamingTemplate {
     /// # Parameters
     ///
     /// - `template`: the template text, for example
-    ///   `{album_artist}/{album}[ ({year})]/{disc_prefix}{track:02} - {title}.{ext}`.
+    ///   `{album_artist}/{album}[ ({year})]/{disc_prefix}[{track:02} - ]{title}.{ext}`.
     ///
     /// # Returns
     ///

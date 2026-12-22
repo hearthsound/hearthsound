@@ -349,6 +349,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- An imported file whose track number is unknown no longer starts with ` - `: the default `library.naming_template` puts the track prefix in an optional group, so a catalog hit with no track number imports as `<Artist>/<Album>/<Title>.<ext>`.
 - The server no longer holds about 500 MB more memory after installing or
   upgrading a plugin. Compiling a plugin component now runs on one thread: the
   compiler's thread pool kept that memory reserved for as long as the server
