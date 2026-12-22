@@ -50,11 +50,11 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/ffmpeg
-          key: ffmpeg-n9.0-linux64-gpl
+          key: ffmpeg-n9.1-linux64-gpl
       - if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p ~/ffmpeg
-          curl -sSfL https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.0-latest-linux64-gpl-9.0.tar.xz \
+          curl -sSfL https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.1-latest-linux64-gpl-9.1.tar.xz \
             | tar xJ -C ~/ffmpeg --strip-components=2 --wildcards '*/bin/ffmpeg' '*/bin/ffprobe'
       - run: echo "$HOME/ffmpeg" >> "$GITHUB_PATH"
       # The fixture plugins only change with their sources or the interface.
