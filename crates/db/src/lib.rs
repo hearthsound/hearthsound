@@ -294,11 +294,10 @@ async fn refuse_legacy_schema(pool: &SqlitePool) -> Result<(), DbError> {
     if has_table == 0 {
         return Ok(());
     }
-    let description: Option<String> = sqlx::query_scalar(
-        "SELECT description FROM _sqlx_migrations WHERE version = 1",
-    )
-    .fetch_optional(pool)
-    .await?;
+    let description: Option<String> =
+        sqlx::query_scalar("SELECT description FROM _sqlx_migrations WHERE version = 1")
+            .fetch_optional(pool)
+            .await?;
     if description.as_deref() == Some("initial") {
         return Err(DbError::LegacySchema);
     }

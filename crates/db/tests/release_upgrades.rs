@@ -46,7 +46,9 @@ fn release_dumps() -> Vec<PathBuf> {
 /// or when the dump cannot be executed.
 async fn load_dump(dump: &Path) -> (Database, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
-    let database = Database::open(&dir.path().join("hearthsound.db")).await.unwrap();
+    let database = Database::open(&dir.path().join("hearthsound.db"))
+        .await
+        .unwrap();
     // The dump is a fixture of this repository, generated from a throwaway
     // local database, so it holds no untrusted data.
     let sql = std::fs::read_to_string(dump).unwrap();
@@ -107,7 +109,9 @@ async fn a_release_database_takes_a_later_migration() {
         "CREATE TABLE release_probe (id INTEGER PRIMARY KEY);\n",
     )
     .unwrap();
-    let migrator = sqlx::migrate::Migrator::new(probe_dir.path()).await.unwrap();
+    let migrator = sqlx::migrate::Migrator::new(probe_dir.path())
+        .await
+        .unwrap();
 
     let outcome = database
         .migrate(&migrator, &dir.path().join("backups"))

@@ -96,9 +96,7 @@ async fn credentials_never_reach_the_logs() {
         .client
         .post(format!("{base}/api/v1/auth/login"))
         .header(CONTENT_TYPE, "application/json")
-        .body(
-            serde_json::json!({ "username": USERNAME, "password": wrong }).to_string(),
-        )
+        .body(serde_json::json!({ "username": USERNAME, "password": wrong }).to_string())
         .send()
         .await
         .unwrap();
@@ -116,8 +114,7 @@ async fn credentials_never_reach_the_logs() {
         .await
         .unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::CREATED);
-    let created: serde_json::Value =
-        serde_json::from_str(&response.text().await.unwrap()).unwrap();
+    let created: serde_json::Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
     let secret = created["secret"].as_str().unwrap();
 
     let logs = String::from_utf8_lossy(&buffer(&capture)).into_owned();
