@@ -3,6 +3,15 @@
 #
 #   docker compose up -d
 #
+# Before the first start, create the runtime directories owned by the image's
+# service account (uid 1000): Docker creates a missing bind-mount directory as
+# root, which that account cannot write.
+#
+#   mkdir -p data storage downloads slskd
+#
+# If your user is not uid 1000, follow with
+# `sudo chown -R 1000:1000 data storage downloads slskd`.
+#
 # The image bakes its data and storage paths at /data and /storage, so no path
 # environment is set here; the volumes below mount the host directories at those
 # container paths. `./data`, `./storage`, `./downloads` and `./slskd` are runtime
@@ -18,15 +27,27 @@
 #     instance is configured with the key part after the last `;`. Use a
 #     Soulseek account no other client is signed in with: the server
 #     disconnects the older session when the same account logs in twice.
-#   - Sign in at http://localhost:5030 and set
-#     `transfers.download.destination.permissions.mode` to a mode with execute
-#     bits, for example `777`. The mode covers directories too, and without
-#     execute bits the plugin cannot traverse into the completed download tree.
-#     slskd's own configuration can only be edited from a signed-in web session,
-#     not with an API key.
-#   - Share at least one folder. The Soulseek network bans non-sharers, so a
+#   - After the first start, edit `./slskd/slskd.yml` (the file slskd writes
+#     into `./slskd`; remote configuration stays off, so the web UI cannot edit
+#     it) and set:
+#
+#         shares:
+#           directories:
+#             - /app/shared
+#
+#         transfers:
+#           download:
+#             destination:
+#               permissions:
+#                 mode: "777"
+#
+#     then run `docker compose restart slskd`. The mode covers directories too,
+#     and without execute bits the plugin cannot traverse into the completed
+#     download tree. Put at least one file under `./slskd/shared` (visible to
+#     slskd as `/app/shared`); the Soulseek network bans non-sharers, so a
 #     non-sharing slskd is starved of results.
-#   - Keep `transfers.download.slots` generous.
+#   - Keep `transfers.download.slots` generous (under `transfers.download` in
+#     the same file).
 #
 # Then install the slskd plugin from the index, register this stack's import
 # root, and assign the instance to the acquisition layer:
