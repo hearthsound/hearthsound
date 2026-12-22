@@ -7,7 +7,13 @@
 # passed, so neither tool compiles anything: the release archive is downloaded,
 # its binary is dropped into place, and both packages are produced on a single
 # x86_64 runner. No musl toolchain, no xtask fetches, no arm runner, and no
-# cross-compilation are needed because packaging never builds.
+# cross-compilation are needed because packaging never builds. Each package is
+# uploaded with its own `<file>.sha256`, in the same `<hash> *<file>` form dist
+# writes for the archives, for distributions that repackage them.
+#
+# The `title` job retitles the release with the bare version (`0.1.7`): the
+# generated workflow titles it with the changelog heading, which carries the
+# date that GitHub already shows under the title.
 #
 # Triggered two ways:
 #   * workflow_call - dist passes the plan manifest (unused here; the tag is read
@@ -37,6 +43,16 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  title:
+    name: release title
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Title the release by its version
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --title "${TAG#v}"
+
   packages:
     name: packages (deb + rpm)
     runs-on: ubuntu-24.04
@@ -84,4 +100,10 @@ jobs:
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
-          gh release upload "$TAG" target/debian/*.deb target/*/generate-rpm/*.rpm --clobber
+          mkdir -p upload
+          cp target/debian/*.deb target/*/generate-rpm/*.rpm upload/
+          cd upload
+          for FILE in *.deb *.rpm; do
+            sha256sum --binary "$FILE" > "$FILE.sha256"
+          done
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" ./* --clobber
