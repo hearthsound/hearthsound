@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-22
+
+Scheduled playlist updates: every connected service refreshes its generated playlists on the listener's own schedule, and missing tracks are acquired in the background.
+
+### Added
+
+- Each user chooses how often and, unless Hourly is chosen, at what server-local time a connected service refreshes its generated playlists, using only the frequencies and time precision the plugin allows; an hour-precision plugin runs at a random minute within the chosen hour.
+- When a refresh writes a generated playlist, its missing tracks are acquired at background priority on the owner's behalf and land in the cache storage class, staying evictable until pinned; without the acquire permission the playlist is still imported and nothing is acquired.
+- Plugins can declare `minServerVersion`; the server skips index versions newer than itself, ignores unknown index fields, and refuses a newer plugin archive installed by hand with a message saying which Hearthsound version it requires.
+- The web client shows a Playlist updates control on Connected Services for each linked service that generates playlists.
+
+### Changed
+
+- **Breaking:** a discovery plugin is asked for generated playlists only when its manifest declares `generatedPlaylists`; update ListenBrainz to 0.3.0 (bundled in this release) to keep its generated playlists refreshing.
+- The single daily discovery sync schedule is replaced by per-link schedules; a link without a chosen schedule refreshes at the plugin's default frequency and 04:00.
+
 ## [0.1.7] - 2026-12-21
 
 The first public release. Hearthsound now installs from static Linux binaries, `.deb` and `.rpm` packages, container images (GHCR and Docker Hub), a Helm chart and the AUR.
