@@ -1085,12 +1085,31 @@ async fn an_index_url_installs_over_the_command_line_and_is_enabled() {
     )
     .await;
     assert_eq!(status, reqwest::StatusCode::CREATED, "{instance}");
-    // The mandatory MusicBrainz instance the server bundles stays in the layer.
+    // Put `meta` first in the metadata layer, keeping whatever the layer
+    // already holds (the bundled MusicBrainz instance when plugins are embedded).
+    let (status, layers) = admin_json(client.get(format!("{base}/layers")), key).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{layers}");
+    let existing: Vec<String> = layers["layers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|layer| layer["layer"] == "metadata")
+        .map(|layer| {
+            layer["instances"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|slug| slug.as_str().unwrap().to_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut desired = vec!["meta".to_owned()];
+    desired.extend(existing.into_iter().filter(|slug| slug != "meta"));
     let (status, layers) = admin_json(
         client
             .put(format!("{base}/layers/metadata"))
             .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(json!(["meta", "musicbrainz"]).to_string()),
+            .body(json!(desired).to_string()),
         key,
     )
     .await;
@@ -1102,7 +1121,7 @@ async fn an_index_url_installs_over_the_command_line_and_is_enabled() {
         .iter()
         .map(|instance| instance.slug().to_string())
         .collect();
-    assert_eq!(served, vec!["meta".to_owned(), "musicbrainz".to_owned()]);
+    assert_eq!(served, desired);
     server.shutdown().await.unwrap();
 }
 
