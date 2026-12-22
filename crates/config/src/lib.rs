@@ -6,11 +6,12 @@
 //! settings, the typed keys used to read them, and the resolution rules; the
 //! [`bootstrap`] module loads the bootstrap keys and hands the file's
 //! `[settings]` table over as the file layer, [`settings`] owns the database
-//! layer and the change notification, and [`secret`] owns the AES-256-GCM key
-//! material.
+//! layer and the change notification, [`secret`] owns the AES-256-GCM key
+//! material, and [`reference`] renders the runtime settings reference.
 #![forbid(unsafe_code)]
 
 pub mod bootstrap;
+pub mod reference;
 pub mod secret;
 pub mod settings;
 
