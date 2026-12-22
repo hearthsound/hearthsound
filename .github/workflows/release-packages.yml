@@ -15,6 +15,11 @@
 # generated workflow titles it with the changelog heading, which carries the
 # date that GitHub already shows under the title.
 #
+# The `notes` job runs once the packages are uploaded and rewrites the notes'
+# "## Download" section with `.github/release-downloads.sh`: dist writes that
+# table from its own artifacts only, so it would list the musl archives alone,
+# and the script lists every file of the release with its checksum.
+#
 # Triggered two ways:
 #   * workflow_call - dist passes the plan manifest (unused here; the tag is read
 #     from github.ref_name, which is the release tag for a tag push).
@@ -107,3 +112,19 @@ jobs:
             sha256sum --binary "$FILE" > "$FILE.sha256"
           done
           gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" ./* --clobber
+
+  notes:
+    name: release notes downloads
+    needs: packages
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: List every release file in the notes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: bash .github/release-downloads.sh "$TAG" "$GITHUB_REPOSITORY"
