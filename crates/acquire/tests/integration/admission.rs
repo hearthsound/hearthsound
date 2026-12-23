@@ -14,6 +14,7 @@ use crate::common::{
 use hearthsound_acquire::orchestrator::{
     AcquireOutcome, AcquireRequest, AcquisitionProgress, AlbumAcquireRequest,
 };
+use hearthsound_config::{SettingValue, keys};
 use hearthsound_core::events::ServerEvent;
 use hearthsound_core::{AcquisitionState, Availability, FailureReason, ParkReason, Priority};
 use serde_json::json;
@@ -975,4 +976,122 @@ async fn an_unwritable_staging_root_fails_the_admission() {
                     .is_some_and(|message| message.contains("staging directory"))),
         "the ledger says why the admission failed"
     );
+}
+
+/// Runs one acquisition that fails with a song-specific reason, so the track
+/// ends in its unavailable cooldown.
+///
+/// # Parameters
+///
+/// - `env`: the environment whose backend finds no candidate.
+/// - `track`: the track to request.
+///
+/// # Returns
+///
+/// The cooldown instant the failed acquisition wrote.
+async fn fail_into_cooldown(env: &Env, track: hearthsound_core::EntityId) -> i64 {
+    env.start();
+    let started = env
+        .orchestrator
+        .request(AcquireRequest::new(track, Priority::Play, "user request"))
+        .await
+        .unwrap();
+    let id = started.acquisition_id().expect("the request admits a job");
+    let row = env.wait_for_terminal(id).await;
+    assert_eq!(row.state, AcquisitionState::Failed);
+    assert_eq!(row.failure_reason, Some(FailureReason::NoCandidates));
+    let until = env
+        .track(track)
+        .await
+        .unavailable_until
+        .expect("a song-specific failure cools the track down");
+    assert!(until > now_millis());
+    until
+}
+
+#[tokio::test]
+async fn a_layer_change_releases_a_cooldown() {
+    let fixture = config(one_candidate(), "no-candidates", 0, "downloads", ".flac");
+    let env = Env::new(fixture, InstanceLimits::default(), &[]).await;
+    let track = env.remote_track("Hello Song", "Hello Artist").await;
+    let until = fail_into_cooldown(&env, track).await;
+
+    let refused = env
+        .orchestrator
+        .request(AcquireRequest::new(track, Priority::Play, "user request"))
+        .await
+        .unwrap();
+    assert!(
+        matches!(refused, AcquireOutcome::CoolingDown { .. }),
+        "without a layer change the hold stays, got {refused:?}"
+    );
+
+    let other = config(one_candidate(), "no-candidates", 0, "downloads", ".flac");
+    env.add_instance("other", other).await;
+
+    let next = env
+        .orchestrator
+        .request(AcquireRequest::new(track, Priority::Play, "user request"))
+        .await
+        .unwrap();
+    assert!(
+        matches!(next, AcquireOutcome::Started(_)),
+        "a changed acquisition layer releases the hold, got {next:?}"
+    );
+    let row = env.track(track).await;
+    assert_eq!(row.unavailable_until, None);
+    assert_eq!(row.availability, Availability::Acquiring);
+    assert!(until > 0);
+}
+
+#[tokio::test]
+async fn an_unchanged_layer_keeps_a_cooldown() {
+    let fixture = config(one_candidate(), "no-candidates", 0, "downloads", ".flac");
+    let env = Env::new(fixture, InstanceLimits::default(), &[]).await;
+    let track = env.remote_track("Hello Song", "Hello Artist").await;
+    let until = fail_into_cooldown(&env, track).await;
+
+    // Two requests against the unchanged layer both leave the hold, and the
+    // instant the first failure wrote stays.
+    for _ in 0..2 {
+        let refused = env
+            .orchestrator
+            .request(AcquireRequest::new(track, Priority::Play, "user request"))
+            .await
+            .unwrap();
+        assert!(
+            matches!(refused, AcquireOutcome::CoolingDown { .. }),
+            "got {refused:?}"
+        );
+    }
+    assert_eq!(env.track(track).await.unavailable_until, Some(until));
+    assert_eq!(env.acquisitions_for(track).await, 1);
+}
+
+#[tokio::test]
+async fn a_quality_profile_change_releases_a_cooldown() {
+    let fixture = config(one_candidate(), "no-candidates", 0, "downloads", ".flac");
+    let env = Env::new(fixture, InstanceLimits::default(), &[]).await;
+    let track = env.remote_track("Hello Song", "Hello Artist").await;
+    fail_into_cooldown(&env, track).await;
+
+    env.settings
+        .set(
+            keys::ACQUISITION_QUALITY_PROFILE.name(),
+            SettingValue::String("compact".to_owned()),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let next = env
+        .orchestrator
+        .request(AcquireRequest::new(track, Priority::Play, "user request"))
+        .await
+        .unwrap();
+    assert!(
+        matches!(next, AcquireOutcome::Started(_)),
+        "a quality profile change releases the hold, got {next:?}"
+    );
+    assert_eq!(env.track(track).await.unavailable_until, None);
 }

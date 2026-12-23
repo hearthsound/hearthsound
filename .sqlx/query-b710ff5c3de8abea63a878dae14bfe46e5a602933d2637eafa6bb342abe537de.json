@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO acquisition_layer (id, fingerprint, changed_at) VALUES (1, ?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "b710ff5c3de8abea63a878dae14bfe46e5a602933d2637eafa6bb342abe537de"
+}

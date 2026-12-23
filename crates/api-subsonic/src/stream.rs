@@ -49,6 +49,14 @@
 //! cooldown, or an elapsed wait is still answered as a status code: `hold`
 //! answers `404` when the acquisition fails and `503` when its wait elapses.
 //!
+//! A held stream can also start before the file stops growing: when the
+//! acquisition's own download reports a progressive file (an instance whose
+//! capabilities say it can stream while downloading), or a fast-start session
+//! has one, the stream begins from that growing file. A fast-start file hands
+//! off to the lossless file when the acquisition aligns it; an acquisition's
+//! own download has no handoff and simply stops growing when the download
+//! completes.
+//!
 //! # A stream is a session
 //!
 //! Serving bytes registers a stream session in the activity service's
@@ -83,7 +91,7 @@ use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use futures_util::{StreamExt, TryStream, TryStreamExt, stream};
 use hearthsound_acquire::AcquireError;
-use hearthsound_acquire::fast_start::FastStartLease;
+use hearthsound_acquire::growing::GrowingFileLease;
 use hearthsound_acquire::orchestrator::{
     AcquireOutcome, AcquireRequest, AcquisitionHandle, AcquisitionOrchestrator, AcquisitionProgress,
 };
@@ -134,11 +142,11 @@ pub struct StreamRequest {
     /// pending stream starts an acquisition on the requester's behalf; the
     /// service answers `403` rather than searching for a user who may not.
     pub can_acquire: bool,
-    /// How a held stream may start from a progressive fast-start file.
+    /// How a held stream may start from a growing file.
     pub fast_start: FastStartMode,
 }
 
-/// How a held stream may start from a progressive fast-start file.
+/// How a held stream may start from a growing file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FastStartMode {
     /// Never serve a fast-start file; wait for the stored file.
@@ -713,13 +721,15 @@ impl StreamService {
                     retry_after_secs: RETRY_AFTER_SECS,
                 })
             }
-            Ok(Ok(progress)) if !progress.is_terminal() && progress.fast_start => {
+            Ok(Ok(progress))
+                if !progress.is_terminal() && (progress.fast_start || progress.progressive) =>
+            {
                 let lease = self
                     .pending
                     .as_ref()
-                    .and_then(|source| source.fast_start(progress.acquisition_id));
+                    .and_then(|source| source.growing_file(progress.acquisition_id));
                 match lease {
-                    Some(lease) => self.serve_fast_start(request, track, lease).await,
+                    Some(lease) => self.serve_growing(request, track, lease).await,
                     None => {
                         let remaining = max_wait.saturating_sub(started.elapsed());
                         self.serve_held_settled(request, track, settled, remaining)
@@ -788,28 +798,32 @@ impl StreamService {
         }
     }
 
-    /// Serves a held stream from a progressive fast-start file.
+    /// Serves a held stream from a playable growing file.
     ///
-    /// The response carries no validators and no ranges, like a transcode. In
-    /// [`FastStartMode::Server`] the stream switches to the lossless file when
-    /// the acquisition aligns it; in [`FastStartMode::Client`] the client pulls
-    /// the lossless stream itself and this stream never switches.
+    /// The file is the acquisition's own progressive download when it has one,
+    /// else its fast-start file. The response carries no validators and no
+    /// ranges, like a transcode. In [`FastStartMode::Server`] a lease that
+    /// carries a handoff switches to the lossless file when the acquisition
+    /// aligns it; a progressive download has no handoff and simply stops
+    /// growing when the download completes, or ends early when the attempt
+    /// fails. In [`FastStartMode::Client`] the client pulls the lossless stream
+    /// itself and this stream never switches.
     ///
     /// # Parameters
     ///
     /// - `request`: the request being answered.
     /// - `track`: the track being streamed.
-    /// - `lease`: the lease on the playable fast-start file.
+    /// - `lease`: the lease on the playable growing file.
     ///
     /// # Errors
     ///
     /// Returns a server-side error when the encoder cannot be started or fails
     /// before its first chunk, and when the response headers cannot be built.
-    async fn serve_fast_start(
+    async fn serve_growing(
         &self,
         request: &StreamRequest,
         track: EntityId,
-        lease: FastStartLease,
+        lease: GrowingFileLease,
     ) -> Result<Response, StreamError> {
         let format = match request.format {
             StreamFormat::Transcode(format) => format,
@@ -829,7 +843,11 @@ impl StreamService {
         let handoff = HandoffRequest {
             path: lease.path.clone(),
             growing: lease.growing.clone(),
-            switch: (request.fast_start == FastStartMode::Server).then(|| lease.handoff.clone()),
+            switch: if request.fast_start == FastStartMode::Server {
+                lease.handoff.clone()
+            } else {
+                None
+            },
             format,
             max_bitrate_kbps: request.max_bitrate_kbps,
         };
@@ -1148,7 +1166,7 @@ pub trait PendingSource: Send + Sync {
         can_acquire: bool,
     ) -> Result<PendingOutcome, AcquireError>;
 
-    /// Returns a lease on an acquisition's playable fast-start file.
+    /// Returns a lease on a playable growing file.
     ///
     /// # Parameters
     ///
@@ -1156,8 +1174,9 @@ pub trait PendingSource: Send + Sync {
     ///
     /// # Returns
     ///
-    /// The lease, or `None` when no fast-start file is playable.
-    fn fast_start(&self, acquisition: Uuid) -> Option<FastStartLease>;
+    /// A lease on the acquisition's own progressive download when it is
+    /// playable, else on its fast-start file; `None` when neither is.
+    fn growing_file(&self, acquisition: Uuid) -> Option<GrowingFileLease>;
 }
 
 /// What the acquisition layer decided about a pending track.
@@ -1207,9 +1226,10 @@ impl PendingSource for AcquisitionOrchestrator {
         })
     }
 
-    /// Delegates to the orchestrator's fast-start lease.
-    fn fast_start(&self, acquisition: Uuid) -> Option<FastStartLease> {
-        AcquisitionOrchestrator::fast_start(self, acquisition)
+    /// Delegates to the orchestrator's progressive and fast-start leases.
+    fn growing_file(&self, acquisition: Uuid) -> Option<GrowingFileLease> {
+        AcquisitionOrchestrator::progressive(self, acquisition)
+            .or_else(|| AcquisitionOrchestrator::fast_start(self, acquisition))
     }
 }
 

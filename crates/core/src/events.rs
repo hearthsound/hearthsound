@@ -169,6 +169,9 @@ pub struct AcquisitionUpdated {
     /// Whether a fast-start file is playable now.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fast_start: bool,
+    /// Whether the acquisition's own download is playable while it grows.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub progressive: bool,
     /// Why the acquisition is waiting for a source, when it is parked.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub park_reason: Option<ParkReason>,
@@ -781,6 +784,7 @@ mod tests {
                 failure_detail: None,
                 awaiting_source: false,
                 fast_start: false,
+                progressive: false,
                 park_reason: None,
             }),
             ServerEvent::TrackAvailability(TrackAvailability {
@@ -888,6 +892,7 @@ mod tests {
             failure_detail: None,
             awaiting_source: false,
             fast_start: false,
+            progressive: false,
             park_reason: None,
         });
         assert_eq!(
@@ -921,6 +926,7 @@ mod tests {
             failure_detail: Some("Searched yt-dlp: found nothing.".to_owned()),
             awaiting_source: false,
             fast_start: false,
+            progressive: false,
             park_reason: None,
         });
         let value = serde_json::to_value(&event).unwrap();
@@ -949,6 +955,7 @@ mod tests {
             failure_detail: None,
             awaiting_source: true,
             fast_start: false,
+            progressive: false,
             park_reason: Some(ParkReason::SourceUnavailable),
         });
         let value = serde_json::to_value(&event).unwrap();

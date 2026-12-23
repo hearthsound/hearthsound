@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE acquisition_layer SET fingerprint = ?, changed_at = ? WHERE id = 1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "c0766564632d2ade688b7d94141323bf187a1d18f7c8119b3e21dea7484485d7"
+}

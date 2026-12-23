@@ -3,8 +3,9 @@
 //! Progress snapshots arrive from poll loops, from state transitions and from
 //! the download heartbeat. Publishing every one of them would flood the stream
 //! on a fast poll, and publishing none would leave a slow download silent. The
-//! gate publishes a change of state, priority, instance, failure reason or
-//! file at once, and otherwise at most one snapshot per
+//! gate publishes a change of state, priority, instance, failure reason,
+//! fast-start or progressive flag, or file at once, and otherwise at most one
+//! snapshot per
 //! [`ANNOUNCE_INTERVAL`] per acquisition. The caller passes the current time
 //! in, so the window can be pinned in tests without sleeping.
 
@@ -103,13 +104,15 @@ impl AnnounceGate {
 ///
 /// # Returns
 ///
-/// `true` when the state, priority, instance, failure reason or file differs.
-/// Percentage and estimate changes alone do not count.
+/// `true` when the state, priority, instance, failure reason, fast-start or
+/// progressive flag, or file differs. Percentage and estimate changes alone do
+/// not count.
 fn significantly_changed(previous: &AcquisitionProgress, next: &AcquisitionProgress) -> bool {
     previous.state != next.state
         || previous.priority != next.priority
         || previous.instance != next.instance
         || previous.failure_reason != next.failure_reason
         || previous.fast_start != next.fast_start
+        || previous.progressive != next.progressive
         || previous.file != next.file
 }

@@ -448,6 +448,7 @@ impl AcquisitionOrchestrator {
         file_key: &str,
         detail: &str,
     ) -> Result<(), AcquireError> {
+        self.drop_progressive(row.id);
         let days = self
             .settings()
             .current()

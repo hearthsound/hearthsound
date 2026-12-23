@@ -149,6 +149,10 @@ async fn availabilities(call: &Call, ids: &[String]) -> Result<Vec<Object>, Subs
         .acquisitions()
         .map(|orchestrator| orchestrator.playable_fast_starts())
         .unwrap_or_default();
+    let progressives = state
+        .acquisitions()
+        .map(|orchestrator| orchestrator.playable_progressives())
+        .unwrap_or_default();
     let mut subjects = HashMap::new();
     for id in ids {
         if let Some(subject) = vendor::resolve(state, id).await? {
@@ -214,6 +218,9 @@ async fn availabilities(call: &Call, ids: &[String]) -> Result<Vec<Object>, Subs
                 entry = entry.set("acquisitionId", acquisition_id(row.id));
                 if fast_starts.contains(&row.id) {
                     entry = entry.set("fastStart", true);
+                }
+                if progressives.contains(&row.id) {
+                    entry = entry.set("progressive", true);
                 }
                 if let Some(percent) = row.percent() {
                     entry = entry.set("percent", i64::from(percent));
@@ -645,6 +652,7 @@ async fn record(
     rows: &mut Vec<Object>,
 ) -> Result<(), SubsonicError> {
     let fast_starts = orchestrator.playable_fast_starts();
+    let progressives = orchestrator.playable_progressives();
     match outcome {
         AcquireOutcome::Started(handle) | AcquireOutcome::Joined(handle) => {
             let row = orchestrator
@@ -653,7 +661,12 @@ async fn record(
                 .await
                 .map_err(|error| failure(ACQUIRE_OPERATION, &error))?;
             if let Some(row) = row {
-                rows.push(acquisition_row(&row, instances, &fast_starts));
+                rows.push(acquisition_row(
+                    &row,
+                    instances,
+                    &fast_starts,
+                    &progressives,
+                ));
             }
             Ok(())
         }
@@ -671,7 +684,7 @@ async fn record(
                     .map_err(|error| failure(ACQUIRE_OPERATION, &error))?
             };
             if let Some(row) = latest.get(&track_id) {
-                rows.push(acquisition_row(row, instances, &fast_starts));
+                rows.push(acquisition_row(row, instances, &fast_starts, &progressives));
             }
             Ok(())
         }
@@ -692,16 +705,19 @@ async fn record(
 /// - `row`: the ledger row.
 /// - `instances`: the instance slugs the registry serves, keyed by id.
 /// - `fast_starts`: the acquisitions whose fast-start file is playable now.
+/// - `progressives`: the acquisitions whose own download is playable while it
+///   grows.
 ///
 /// # Returns
 ///
 /// The row, in the order the vendor extension documents: its client id, its
 /// target, its state and priority, and the optional progress, instance, fast
-/// start and failure.
+/// start, progressive and failure.
 fn acquisition_row(
     row: &AcquisitionRow,
     instances: &HashMap<Uuid, String>,
     fast_starts: &HashSet<Uuid>,
+    progressives: &HashSet<Uuid>,
 ) -> Object {
     let mut object = Object::new()
         .set("id", acquisition_id(row.id))
@@ -710,6 +726,9 @@ fn acquisition_row(
         .set("priority", row.priority.as_str());
     if fast_starts.contains(&row.id) {
         object = object.set("fastStart", true);
+    }
+    if progressives.contains(&row.id) {
+        object = object.set("progressive", true);
     }
     if let Some(percent) = row.percent() {
         object = object.set("percent", i64::from(percent));
@@ -816,9 +835,10 @@ pub async fn hs_get_acquisitions(call: Call) -> Encoded {
     };
     let instances = instance_slugs(state);
     let fast_starts = orchestrator.playable_fast_starts();
+    let progressives = orchestrator.playable_progressives();
     let entries: Vec<Object> = rows
         .iter()
-        .map(|row| acquisition_row(row, &instances, &fast_starts))
+        .map(|row| acquisition_row(row, &instances, &fast_starts, &progressives))
         .collect();
     call.encode(Response::ok().member(
         "acquisitions",

@@ -235,7 +235,10 @@ async fn a_play_request_serves_the_fast_start_file_then_hands_off() {
     );
     assert_eq!(upgraded.quality, QualityTier::Lossless);
 
-    let mut handoff = lease.handoff.clone();
+    let mut handoff = lease
+        .handoff
+        .clone()
+        .expect("a fast-start lease carries a handoff");
     let signal = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if !matches!(*handoff.borrow(), HandoffSignal::Pending) {

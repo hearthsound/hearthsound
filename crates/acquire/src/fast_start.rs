@@ -4,7 +4,7 @@
 //! session on the progressive instance named by
 //! `acquisition.fast_start.instance`. The session searches that instance with
 //! the fast-start quality profile, downloads the best candidate, and exposes the
-//! growing file through a [`FastStartLease`] once at least [`PLAYABLE_BYTES`]
+//! growing file through a [`GrowingFileLease`] once at least [`PLAYABLE_BYTES`]
 //! are on disk. A client holding a lease starts playing the fast file while the
 //! lossless acquisition continues; when the lossless file is imported, the
 //! session aligns the two and publishes a [`HandoffSignal`] so the stream
@@ -36,6 +36,7 @@ use crate::download::{
     DownloadOutcome, POLL_RETRY_LIMIT, ResolvedFile, STAGING_ROOT, resolve_output,
 };
 use crate::error::AcquireError;
+use crate::growing::{GrowingFileLease, LeaseGuard};
 use crate::import::HandoffOutcome;
 use crate::orchestrator::AcquisitionOrchestrator;
 use crate::repo::AcquisitionRow;
@@ -127,67 +128,6 @@ pub(crate) enum FastStartFinish {
     /// The fast-start download failed or the session did not run, with why in
     /// plain words when the listener should hear it.
     Failed(Option<String>),
-}
-
-/// A lease on a playable fast-start file.
-///
-/// The lease keeps the session from cleaning up its staging directory while a
-/// stream is playing the fast file. Dropping it tells the session the stream
-/// is gone.
-pub struct FastStartLease {
-    /// The absolute path of the playable fast file.
-    pub path: PathBuf,
-    /// `true` while the file may still grow.
-    pub growing: watch::Receiver<bool>,
-    /// The handoff signal for switching to the lossless file.
-    pub handoff: watch::Receiver<HandoffSignal>,
-    /// When the stream first started playing the file.
-    playing: Arc<OnceLock<Instant>>,
-    /// The guard that decrements the session's lease count on drop.
-    _guard: Option<LeaseGuard>,
-}
-
-impl FastStartLease {
-    /// Marks the stream as having started playing the file.
-    pub fn mark_playing(&self) {
-        let _ = self.playing.set(Instant::now());
-    }
-
-    /// Builds a lease with no session behind it, for tests.
-    ///
-    /// # Parameters
-    ///
-    /// - `path`: the fast-start file to serve.
-    /// - `growing`: the growth signal.
-    /// - `handoff`: the handoff signal.
-    pub fn detached(
-        path: PathBuf,
-        growing: watch::Receiver<bool>,
-        handoff: watch::Receiver<HandoffSignal>,
-    ) -> FastStartLease {
-        FastStartLease {
-            path,
-            growing,
-            handoff,
-            playing: Arc::new(OnceLock::new()),
-            _guard: None,
-        }
-    }
-}
-
-/// Decrements a session's lease count when its stream ends.
-struct LeaseGuard {
-    /// The session's lease counter.
-    leases: Arc<watch::Sender<usize>>,
-}
-
-impl Drop for LeaseGuard {
-    /// Drops one lease from the session.
-    fn drop(&mut self) {
-        self.leases.send_modify(|count| {
-            *count = count.saturating_sub(1);
-        });
-    }
 }
 
 /// Tracks how long the lossless download's ETA has exceeded the fast-start
@@ -333,16 +273,16 @@ impl AcquisitionOrchestrator {
     ///
     /// A lease carrying the fast file's path and signals, or `None` when no
     /// session exists or no file is playable yet.
-    pub fn fast_start(&self, id: Uuid) -> Option<FastStartLease> {
+    pub fn fast_start(&self, id: Uuid) -> Option<GrowingFileLease> {
         let session = self.fast_start_sessions().get(&id).cloned()?;
         let path = session.playable.borrow().clone()?;
         session.leases.send_modify(|count| {
             *count += 1;
         });
-        Some(FastStartLease {
+        Some(GrowingFileLease {
             path,
             growing: session.growing.subscribe(),
-            handoff: session.handoff.subscribe(),
+            handoff: Some(session.handoff.subscribe()),
             playing: Arc::clone(&session.playing),
             _guard: Some(LeaseGuard {
                 leases: Arc::clone(&session.leases),
@@ -357,6 +297,23 @@ impl AcquisitionOrchestrator {
             .filter(|(_, session)| session.playable.borrow().is_some())
             .map(|(id, _)| *id)
             .collect()
+    }
+
+    /// Returns whether a live fast-start session is still working on an
+    /// acquisition.
+    ///
+    /// # Parameters
+    ///
+    /// - `id`: the acquisition to check.
+    ///
+    /// # Returns
+    ///
+    /// `true` while a session exists and has not settled, failed or been
+    /// skipped.
+    pub fn fast_start_live(&self, id: Uuid) -> bool {
+        self.fast_start_sessions()
+            .get(&id)
+            .is_some_and(|session| session.live())
     }
 
     /// Returns whether an acquisition has a playable fast-start file.
@@ -666,6 +623,14 @@ impl AcquisitionOrchestrator {
             }
         }
 
+        if self.progressive_playable(session.id) {
+            tracing::debug!(
+                acquisition = %session.id,
+                "the acquisition's own download is playable; skipping fast start"
+            );
+            session.settle_skipped();
+            return Ok(());
+        }
         session.set_state(SessionState::Downloading);
         let slots = self.download_budgets().slots(&session.instance);
         let permit = match slots.try_acquire() {

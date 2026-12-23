@@ -247,6 +247,7 @@ impl AcquisitionOrchestrator {
         tracks: &[EntityId],
         scope: PrewarmScope,
     ) -> Result<usize, crate::AcquireError> {
+        self.release_cooldowns_if_layer_changed().await?;
         let snapshot = self.settings().current();
         let enabled = snapshot
             .get(keys::ACQUISITION_FAST_START_ENABLED)
@@ -274,7 +275,7 @@ impl AcquisitionOrchestrator {
                         Availability::Remote => true,
                         // A play tries a track again once its cooldown has passed.
                         Availability::Unavailable => {
-                            row.unavailable_until.is_some_and(|until| until <= now)
+                            row.unavailable_until.is_none_or(|until| until <= now)
                         }
                         _ => false,
                     });

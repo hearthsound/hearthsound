@@ -1727,6 +1727,49 @@ impl AcquisitionOrchestrator {
         limits: AttemptLimits,
         preempted: &Notify,
     ) -> Result<CandidateAttempt, AcquireError> {
+        self.drop_progressive(row.id);
+        let outcome = self
+            .watch_download_attempt(row, instance, provider, token, limits, preempted)
+            .await;
+        if !matches!(outcome, Ok(CandidateAttempt::Downloaded { .. })) {
+            self.drop_progressive(row.id);
+        }
+        outcome
+    }
+
+    /// Polls one download attempt until it ends, announcing its growing file
+    /// when the backend reports one.
+    ///
+    /// A progressive download's file is resolved and announced playable once
+    /// it holds [`crate::fast_start::PLAYABLE_BYTES`]; until then the attempt is
+    /// polled at the fast-start interval so the first audio is not delayed by
+    /// the interactive polling interval. Once announced, the hopeless rule no
+    /// longer abandons the attempt, because a stream may already be playing the
+    /// file. A completed download hands its final path to the progressive
+    /// entry; [`AcquisitionOrchestrator::watch_download`] drops the entry when
+    /// the attempt ends any other way.
+    ///
+    /// # Parameters
+    ///
+    /// - `row`: the acquisition's ledger row.
+    /// - `instance`: the instance serving the download.
+    /// - `provider`: the instance's acquisition provider.
+    /// - `token`: the download token the backend issued.
+    /// - `limits`: how long the attempt may take and how often it is polled.
+    /// - `preempted`: the notifier a `play` request wakes to take the slot.
+    ///
+    /// # Errors
+    ///
+    /// Returns the ledger error when a progress snapshot cannot be written.
+    async fn watch_download_attempt(
+        &self,
+        row: &AcquisitionRow,
+        instance: &RegistryInstance,
+        provider: &dyn AcquisitionProvider,
+        token: &str,
+        limits: AttemptLimits,
+        preempted: &Notify,
+    ) -> Result<CandidateAttempt, AcquireError> {
         let context = AcquisitionContext::new(self.staging_dir(row.id));
         let stop = self.stop_signal(row.id);
         let abandon = self.abandon_signal(row.id);
@@ -1736,6 +1779,9 @@ impl AcquisitionOrchestrator {
         let mut poll_errors = 0_u32;
         let mut queued_since: Option<Instant> = None;
         let mut hopeless = HopelessClock::default();
+        let mut progressive_announced = false;
+        let mut progressive_pending = false;
+        let mut progressive_ignored = false;
         let mut next_poll = Instant::now() + limits.poll_interval;
         let mut heartbeat =
             tokio::time::interval_at(Instant::now() + ANNOUNCE_INTERVAL, ANNOUNCE_INTERVAL);
@@ -1782,7 +1828,12 @@ impl AcquisitionOrchestrator {
                     });
                 }
             }
-            next_poll = Instant::now() + limits.poll_interval;
+            next_poll = Instant::now()
+                + if progressive_pending && !progressive_announced {
+                    crate::fast_start::FAST_START_POLL
+                } else {
+                    limits.poll_interval
+                };
 
             let state = match provider.poll_download(&context, token).await {
                 Ok(state) => {
@@ -1841,20 +1892,56 @@ impl AcquisitionOrchestrator {
                         });
                     }
                 }
-                DownloadState::Running { progress, .. } => {
+                DownloadState::Running {
+                    progress,
+                    progressive_file,
+                } => {
                     queued_since = None;
                     if progress.bytes > last_bytes {
                         last_bytes = progress.bytes;
                         last_progress = Instant::now();
                     }
                     self.record_progress(row.id, &progress).await?;
+                    if !progressive_announced
+                        && !progressive_ignored
+                        && let Some(file) = progressive_file.as_ref()
+                    {
+                        match resolve_output(instance, &context, file) {
+                            Ok(path) => match tokio::fs::metadata(&path).await {
+                                Ok(metadata)
+                                    if metadata.len() >= crate::fast_start::PLAYABLE_BYTES =>
+                                {
+                                    self.announce_progressive(row.id, path);
+                                    progressive_announced = true;
+                                    tracing::info!(
+                                        acquisition = %row.id,
+                                        instance = instance.slug().as_str(),
+                                        bytes = progress.bytes,
+                                        "the progressive download is playable"
+                                    );
+                                }
+                                Ok(_) => progressive_pending = true,
+                                Err(_) => progressive_pending = true,
+                            },
+                            Err(error) => {
+                                progressive_ignored = true;
+                                progressive_pending = false;
+                                tracing::warn!(
+                                    acquisition = %row.id,
+                                    instance = instance.slug().as_str(),
+                                    %error,
+                                    "the progressive path could not be resolved"
+                                );
+                            }
+                        }
+                    }
                     let stored = StoredProgress {
                         bytes: progress.bytes,
                         total_bytes: progress.total_bytes,
                         speed_bps: progress.speed_bps,
                     };
                     self.announce_download(row, instance, stored.percent(), stored.eta_secs());
-                    if self.fast_start_can_take_over(row.id) {
+                    if !progressive_announced && self.fast_start_can_take_over(row.id) {
                         let now = Instant::now();
                         let eta = stored
                             .eta_secs()
@@ -1884,6 +1971,12 @@ impl AcquisitionOrchestrator {
                     }
                 }
                 DownloadState::Complete(files) => {
+                    self.complete_progressive(
+                        row.id,
+                        files
+                            .first()
+                            .and_then(|first| resolve_output(instance, &context, first).ok()),
+                    );
                     return Ok(CandidateAttempt::Downloaded {
                         token: token.to_owned(),
                         files,

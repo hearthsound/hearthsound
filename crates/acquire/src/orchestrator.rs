@@ -58,6 +58,7 @@ use crate::announce::AnnounceGate;
 use crate::download::DownloadOutcome;
 use crate::error::AcquireError;
 use crate::fast_start::{FAST_START_DIR, FastStartSession};
+use crate::growing::ProgressiveDownload;
 use crate::repo::{
     self, AcquisitionRepository, AcquisitionRow, AcquisitionSummary, LedgerQuery, ListFilter,
     NewAcquisition,
@@ -435,7 +436,11 @@ impl AcquisitionHandle {
     pub async fn wait_until_playable(mut self) -> Result<AcquisitionProgress, AcquireError> {
         loop {
             let snapshot = self.progress.borrow_and_update().clone();
-            if snapshot.is_terminal() || snapshot.awaiting_source || snapshot.fast_start {
+            if snapshot.is_terminal()
+                || snapshot.awaiting_source
+                || snapshot.fast_start
+                || snapshot.progressive
+            {
                 return Ok(snapshot);
             }
             self.progress
@@ -481,6 +486,8 @@ pub struct AcquisitionProgress {
     pub park_reason: Option<ParkReason>,
     /// Whether a fast-start file is playable now.
     pub fast_start: bool,
+    /// Whether the acquisition's own download is playable while it grows.
+    pub progressive: bool,
     /// The absolute path of a file the acquisition has produced, once its
     /// download completed and the files were resolved.
     ///
@@ -725,6 +732,11 @@ struct Inner {
     download_budgets: crate::budget::DownloadBudgets,
     /// The live fast-start sessions, keyed by acquisition id.
     fast_starts: Mutex<HashMap<Uuid, Arc<FastStartSession>>>,
+    /// The live progressive downloads, keyed by acquisition id.
+    progressives: Mutex<HashMap<Uuid, Arc<ProgressiveDownload>>>,
+    /// The acquisition layer fingerprint the cooldowns were last released
+    /// against, cached so an unchanged layer costs no database write.
+    layer_fingerprint: Mutex<Option<String>>,
     /// The tracks whose fast-start video was resolved ahead of play.
     prewarms: crate::prewarm::Prewarms,
     /// Worker slots released early by a hopeless download's fast-start
@@ -855,6 +867,8 @@ impl AcquisitionOrchestrator {
                 search_budgets: crate::budget::InstanceBudgets::new(),
                 download_budgets: crate::budget::DownloadBudgets::new(),
                 fast_starts: Mutex::new(HashMap::new()),
+                progressives: Mutex::new(HashMap::new()),
+                layer_fingerprint: Mutex::new(None),
                 prewarms: crate::prewarm::Prewarms::new(),
                 early_released: Mutex::new(HashSet::new()),
                 started: AtomicBool::new(false),
@@ -1021,6 +1035,33 @@ impl AcquisitionOrchestrator {
         lock(&self.inner.fast_starts)
     }
 
+    /// Returns the live progressive downloads keyed by acquisition id.
+    pub(crate) fn progressive_downloads(
+        &self,
+    ) -> MutexGuard<'_, HashMap<Uuid, Arc<ProgressiveDownload>>> {
+        lock(&self.inner.progressives)
+    }
+
+    /// Returns the cached acquisition layer fingerprint.
+    ///
+    /// # Returns
+    ///
+    /// The last fingerprint the cooldown release compared, or `None` before
+    /// this process has observed one.
+    pub(crate) fn cached_layer_fingerprint(&self) -> Option<String> {
+        lock(&self.inner.layer_fingerprint).clone()
+    }
+
+    /// Caches the acquisition layer fingerprint the cooldowns were released
+    /// against.
+    ///
+    /// # Parameters
+    ///
+    /// - `fingerprint`: the fingerprint now stored in `acquisition_layer`.
+    pub(crate) fn store_layer_fingerprint(&self, fingerprint: String) {
+        *lock(&self.inner.layer_fingerprint) = Some(fingerprint);
+    }
+
     /// Returns the tracks whose fast-start video was resolved ahead of play.
     pub(crate) fn prewarms(&self) -> &crate::prewarm::Prewarms {
         &self.inner.prewarms
@@ -1108,6 +1149,7 @@ impl AcquisitionOrchestrator {
     /// and the database, settings, quota or filesystem error that stopped
     /// admission.
     pub async fn request(&self, request: AcquireRequest) -> Result<AcquireOutcome, AcquireError> {
+        self.release_cooldowns_if_layer_changed().await?;
         if !request.can_acquire {
             tracing::debug!(
                 track = %request.track_id,
@@ -1294,6 +1336,7 @@ impl AcquisitionOrchestrator {
             awaiting_source: parked.is_some(),
             park_reason: parked,
             fast_start: false,
+            progressive: false,
             file: None,
             requested_by: request.requested_by,
         };
@@ -1505,6 +1548,7 @@ impl AcquisitionOrchestrator {
         &self,
         request: AlbumAcquireRequest,
     ) -> Result<Vec<AlbumTrackOutcome>, AcquireError> {
+        self.release_cooldowns_if_layer_changed().await?;
         let tracks = self
             .inner
             .library
@@ -1787,6 +1831,7 @@ impl AcquisitionOrchestrator {
             awaiting_source: parked.is_some(),
             park_reason: parked,
             fast_start: false,
+            progressive: false,
             file: None,
             requested_by: request.requested_by,
         };
@@ -1986,6 +2031,7 @@ impl AcquisitionOrchestrator {
     /// Returns the database error of the park reset or of a row read that
     /// failed.
     pub async fn providers_changed(&self) -> Result<(), AcquireError> {
+        self.release_cooldowns_if_layer_changed().await?;
         self.inner.repository.reset_park_schedule().await?;
         self.notify_work();
         let tracked: Vec<Uuid> = lock(&self.inner.in_flight).keys().copied().collect();
@@ -3171,10 +3217,36 @@ impl AcquisitionOrchestrator {
     /// removal is the same one [`AcquisitionOrchestrator::remove_staging`]
     /// performs.
     ///
+    /// A progressive entry whose file a stream is still leasing is dropped
+    /// first, which tells the stream the file stopped growing, and the removal
+    /// waits for the lease to be dropped before it runs. Both calls made while a
+    /// stream is playing the growing file return at once, and the staging
+    /// directory stays until the stream has closed its file descriptor.
+    ///
     /// # Parameters
     ///
     /// - `id`: the acquisition that reached a terminal state.
     pub(crate) async fn release_staging(&self, id: Uuid) {
+        if let Some(entry) = self.drop_progressive(id)
+            && entry.lease_count() > 0
+        {
+            let this = self.clone();
+            tokio::spawn(async move {
+                entry.wait_until_released().await;
+                this.release_staging_now(id).await;
+            });
+            return;
+        }
+        self.release_staging_now(id).await;
+    }
+
+    /// Stops an acquisition's tool processes and removes its staging directory
+    /// now, without waiting for a stream lease.
+    ///
+    /// # Parameters
+    ///
+    /// - `id`: the acquisition that reached a terminal state.
+    pub(crate) async fn release_staging_now(&self, id: Uuid) {
         let staging = self.staging_dir(id);
         if let Some(backend) = self.remembered_backend(id) {
             backend.provider.release_staging(&staging).await;
@@ -3323,6 +3395,7 @@ impl AcquisitionOrchestrator {
         requested_by: Option<Uuid>,
     ) -> AcquisitionHandle {
         let fast_start = self.fast_start_playable(id);
+        let progressive = self.progressive_playable(id);
         let progress = AcquisitionProgress {
             acquisition_id: id,
             target_id: track_id.map(|track| track.to_string()).unwrap_or_default(),
@@ -3336,6 +3409,7 @@ impl AcquisitionOrchestrator {
             awaiting_source: false,
             park_reason: None,
             fast_start,
+            progressive,
             file: None,
             requested_by,
         };
@@ -3418,6 +3492,7 @@ impl AcquisitionOrchestrator {
                 failure_detail: progress.failure_detail.clone(),
                 awaiting_source: progress.awaiting_source,
                 fast_start: progress.fast_start,
+                progressive: progress.progressive,
                 park_reason: progress.park_reason,
             }),
         );
@@ -3484,6 +3559,7 @@ impl AcquisitionOrchestrator {
             awaiting_source: row.state == AcquisitionState::Queued && row.park_reason.is_some(),
             park_reason: row.park_reason,
             fast_start: self.fast_start_playable(row.id),
+            progressive: self.progressive_playable(row.id),
             file: None,
             requested_by: row.requested_by,
         }

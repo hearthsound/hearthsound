@@ -21,7 +21,7 @@ use axum::http::{HeaderName, Method, Request, StatusCode, header};
 use axum::response::Response;
 use futures_util::StreamExt;
 use hearthsound_acquire::AcquireError;
-use hearthsound_acquire::fast_start::FastStartLease;
+use hearthsound_acquire::growing::GrowingFileLease;
 use hearthsound_acquire::orchestrator::{AcquisitionHandle, AcquisitionProgress};
 use hearthsound_api_subsonic::{PendingOutcome, PendingSource};
 use hearthsound_config::{SettingValue, keys};
@@ -78,6 +78,8 @@ enum Script {
     Denied(FailureReason),
     /// An acquisition whose fast-start file is already playable.
     FastStart,
+    /// An acquisition whose own progressive download is already playable.
+    Progressive,
 }
 
 /// The library write a completing acquisition performs.
@@ -160,13 +162,13 @@ impl Importer {
     }
 }
 
-/// The lease data a fast-start script answers with.
+/// The lease data a fast-start or progressive script answers with.
 struct FastStartParts {
-    /// The playable fast-start file.
+    /// The playable growing file.
     path: PathBuf,
     /// The file's growth signal.
     growing: watch::Receiver<bool>,
-    /// The handoff signal.
+    /// The handoff signal; ignored by a progressive lease.
     handoff: watch::Receiver<HandoffSignal>,
 }
 
@@ -178,6 +180,8 @@ struct FakeSource {
     calls: AtomicUsize,
     /// The fast-start lease parts, when the script has one.
     fast_start: Option<FastStartParts>,
+    /// The progressive lease parts, when the script has one.
+    progressive: Option<FastStartParts>,
 }
 
 impl FakeSource {
@@ -187,6 +191,7 @@ impl FakeSource {
             script,
             calls: AtomicUsize::new(0),
             fast_start: None,
+            progressive: None,
         })
     }
 
@@ -201,6 +206,22 @@ impl FakeSource {
             script,
             calls: AtomicUsize::new(0),
             fast_start: Some(parts),
+            progressive: None,
+        })
+    }
+
+    /// Builds a source that also answers with a progressive lease.
+    ///
+    /// # Parameters
+    ///
+    /// - `script`: what a request returns.
+    /// - `parts`: the growing file and its signals.
+    fn with_progressive(script: Script, parts: FastStartParts) -> Arc<FakeSource> {
+        Arc::new(FakeSource {
+            script,
+            calls: AtomicUsize::new(0),
+            fast_start: None,
+            progressive: Some(parts),
         })
     }
 
@@ -282,9 +303,13 @@ impl PendingSource for FakeSource {
                 });
                 PendingOutcome::Pending(handle)
             }
-            Script::FastStart => {
+            Script::FastStart | Script::Progressive => {
                 let mut initial = progress(track, AcquisitionState::Downloading, None);
-                initial.fast_start = true;
+                if matches!(&self.script, Script::Progressive) {
+                    initial.progressive = true;
+                } else {
+                    initial.fast_start = true;
+                }
                 let (sender, receiver) = watch::channel(initial.clone());
                 let handle = AcquisitionHandle {
                     id: initial.acquisition_id,
@@ -301,12 +326,19 @@ impl PendingSource for FakeSource {
         })
     }
 
-    fn fast_start(&self, _acquisition: Uuid) -> Option<FastStartLease> {
-        self.fast_start.as_ref().map(|parts| {
-            FastStartLease::detached(
+    fn growing_file(&self, _acquisition: Uuid) -> Option<GrowingFileLease> {
+        if let Some(parts) = &self.progressive {
+            return Some(GrowingFileLease::detached(
                 parts.path.clone(),
                 parts.growing.clone(),
-                parts.handoff.clone(),
+                None,
+            ));
+        }
+        self.fast_start.as_ref().map(|parts| {
+            GrowingFileLease::detached(
+                parts.path.clone(),
+                parts.growing.clone(),
+                Some(parts.handoff.clone()),
             )
         })
     }
@@ -331,6 +363,7 @@ fn progress(
         awaiting_source: false,
         park_reason: None,
         fast_start: false,
+        progressive: false,
         file,
         requested_by: None,
     }
@@ -765,6 +798,45 @@ async fn a_fast_start_snapshot_serves_the_progressive_file() {
     assert!(
         (frames as i64 - 44_100).abs() <= 4_410,
         "served {frames} frames from a one-second fast-start file"
+    );
+}
+
+#[tokio::test]
+async fn a_progressive_snapshot_serves_the_growing_file_to_a_third_party_client() {
+    let dir = tempfile::tempdir().unwrap();
+    let growing_file = fixture_file(dir.path(), "growing.flac", 1.0).await;
+    let (growing_tx, growing_rx) = watch::channel(true);
+    let (_handoff_tx, handoff_rx) = watch::channel(HandoffSignal::Pending);
+    let source = FakeSource::with_progressive(
+        Script::Progressive,
+        FastStartParts {
+            path: growing_file,
+            growing: growing_rx,
+            handoff: handoff_rx,
+        },
+    );
+    let fixture = Fixture::with_pending(source).await;
+    let track = pending_track(&fixture).await;
+    let app = fixture.app();
+
+    // A third-party client asks for no format and does not carry hearthsound=1.
+    let response = start(
+        &app,
+        &format!("/rest/stream?id={track}&apiKey={}", fixture.api_key),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(header_of(&response, header::CONTENT_TYPE), "audio/mpeg");
+    assert_eq!(header_of(&response, header::ACCEPT_RANGES), "none");
+
+    // The headers arrive while the file still grows; the file then stops
+    // growing and the stream ends.
+    let _ = growing_tx.send(false);
+    let bytes = collect(response).await;
+    let frames = decoded_frames(dir.path(), "growing.mp3", &bytes).await;
+    assert!(
+        (frames as i64 - 44_100).abs() <= 4_410,
+        "served {frames} frames from a one-second progressive file"
     );
 }
 

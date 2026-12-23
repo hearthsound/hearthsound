@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE tracks SET unavailable_until = NULL, updated_at = ? WHERE availability = 'unavailable' AND unavailable_until IS NOT NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "6398b0b99312c48042e9a0516309cb7bf385abdcd2bf4f09749a500e1231aa9a"
+}

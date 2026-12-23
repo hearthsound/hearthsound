@@ -16,5 +16,6 @@ mod identity;
 mod import;
 mod lifecycle;
 mod prefetch;
+mod progressive;
 mod search;
 mod verification;

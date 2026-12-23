@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-23
+
+### Added
+
+- Songs from a source that can stream while downloading (yt-dlp) start playing before the download finishes, in the web client and in other apps. The web client shows the audio received so far on the seek bar and the download percentage in the queue, and moves to the stored file when it is ready.
+
+### Fixed
+
+- A song that could not be fetched is tried again after a download source or the quality profile changes, instead of staying held by its failure cooldown.
+
 ## [0.3.2] - 2026-12-23
 
 Quick starts no longer use up the source's hourly searches, a song you press play on goes first, and failed fetches say what really went wrong.

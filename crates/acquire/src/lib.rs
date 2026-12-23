@@ -37,6 +37,7 @@
 mod blocklist;
 mod brackets;
 mod budget;
+mod cooldown;
 mod error;
 mod identity;
 mod import;
@@ -46,6 +47,7 @@ pub mod adopt;
 pub mod announce;
 pub mod download;
 pub mod fast_start;
+pub mod growing;
 pub mod normalize;
 pub mod orchestrator;
 pub mod path;
