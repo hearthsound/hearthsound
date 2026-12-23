@@ -115,7 +115,7 @@ RUN apt-get update \
 # The pinned yt-dlp release with its default dependencies, which include the EJS
 # challenge solver the current site extractors use.
 RUN python3 -m venv /opt/yt-dlp \
-    && /opt/yt-dlp/bin/pip install --no-cache-dir "yt-dlp[default]==2026.10.21"
+    && /opt/yt-dlp/bin/pip install --no-cache-dir "yt-dlp[default]==2026.12.12"
 
 # Deno, the JavaScript runtime yt-dlp starts for those challenges, from the
 # pinned release built for the architecture being built.
