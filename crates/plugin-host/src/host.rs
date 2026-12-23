@@ -861,15 +861,21 @@ impl PluginHost {
             .as_ref()
             .map(|process| process.tools.clone())
             .unwrap_or_default();
+        let max_live = crate::process::live_process_budget(&instance.host_config);
         let process = Arc::new(match &self.live_settings {
-            Some(settings) => {
-                ProcessTable::live(&manifest.id, &instance.slug, &tools, settings.clone())
-            }
+            Some(settings) => ProcessTable::live(
+                &manifest.id,
+                &instance.slug,
+                &tools,
+                settings.clone(),
+                max_live,
+            ),
             None => ProcessTable::new(
                 &manifest.id,
                 &instance.slug,
                 &tools,
                 Arc::clone(&self.settings),
+                max_live,
             ),
         });
 

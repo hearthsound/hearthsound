@@ -90,8 +90,30 @@ pub(crate) enum ProcessError {
 /// The most captured bytes one stream keeps before it starts dropping.
 const MAX_UNREAD_OUTPUT: usize = 1024 * 1024;
 
-/// How many processes one instance may have running at once.
-const MAX_LIVE_PROCESSES: usize = 4;
+/// The fewest processes one instance may have running at once.
+const MIN_LIVE_PROCESSES: usize = 4;
+
+/// Returns how many processes one instance may have running at once.
+///
+/// Every download and every acquisition search the administrator lets the
+/// instance run at once may hold a tool process, so the budget is their sum,
+/// and never below [`MIN_LIVE_PROCESSES`]. A plugin cannot raise it: the
+/// limits are the administrator's.
+///
+/// # Parameters
+///
+/// - `host_config`: the instance's host-level settings.
+///
+/// # Returns
+///
+/// The number of processes the instance may have running.
+pub(crate) fn live_process_budget(host_config: &crate::instance::InstanceHostConfig) -> usize {
+    let configured =
+        u64::from(host_config.max_concurrent) + u64::from(host_config.max_concurrent_searches);
+    usize::try_from(configured)
+        .unwrap_or(usize::MAX)
+        .max(MIN_LIVE_PROCESSES)
+}
 
 /// The longest wall-clock limit a plugin may ask for.
 const MAX_TIMEOUT_MS: u32 = 3_600_000;
@@ -127,9 +149,10 @@ enum SettingsSource {
 
 /// The handles, processes, and live-process budget of one table.
 ///
-/// The budget is a semaphore with [`MAX_LIVE_PROCESSES`] permits. `spawn`
-/// reserves one permit before it awaits anything, and the running entry holds
-/// it until the process stops running or its handle is released.
+/// The budget is a semaphore with the instance's [`live_process_budget`] of
+/// permits. `spawn` reserves one permit before it awaits anything, and the
+/// running entry holds it until the process stops running or its handle is
+/// released.
 struct TableInner {
     next_handle: AtomicU64,
     processes: AsyncMutex<HashMap<ProcessHandle, Entry>>,
@@ -138,11 +161,15 @@ struct TableInner {
 
 impl TableInner {
     /// Creates an empty table with every live-process slot free.
-    fn new() -> TableInner {
+    ///
+    /// # Parameters
+    ///
+    /// - `max_live`: how many processes may run at once.
+    fn new(max_live: usize) -> TableInner {
         TableInner {
             next_handle: AtomicU64::new(1),
             processes: AsyncMutex::new(HashMap::new()),
-            slots: Arc::new(tokio::sync::Semaphore::new(MAX_LIVE_PROCESSES)),
+            slots: Arc::new(tokio::sync::Semaphore::new(max_live)),
         }
     }
 }
@@ -210,18 +237,21 @@ impl ProcessTable {
     /// - `slug`: the instance slug, used in log fields.
     /// - `tools`: the tool names the manifest lists.
     /// - `settings`: the resolved settings, read once for this instance.
+    /// - `max_live`: how many processes may run at once, from
+    ///   [`live_process_budget`].
     pub(crate) fn new(
         plugin: &str,
         slug: &Slug,
         tools: &[String],
         settings: Arc<SettingsStore>,
+        max_live: usize,
     ) -> ProcessTable {
         ProcessTable {
             plugin: plugin.to_owned(),
             slug: slug.clone(),
             tools: tools.to_vec(),
             settings: SettingsSource::Snapshot(settings),
-            inner: Arc::new(TableInner::new()),
+            inner: Arc::new(TableInner::new(max_live)),
         }
     }
 
@@ -237,18 +267,21 @@ impl ProcessTable {
     /// - `slug`: the instance slug, used in log fields.
     /// - `tools`: the tool names the manifest lists.
     /// - `settings`: the server's runtime settings.
+    /// - `max_live`: how many processes may run at once, from
+    ///   [`live_process_budget`].
     pub(crate) fn live(
         plugin: &str,
         slug: &Slug,
         tools: &[String],
         settings: Settings,
+        max_live: usize,
     ) -> ProcessTable {
         ProcessTable {
             plugin: plugin.to_owned(),
             slug: slug.clone(),
             tools: tools.to_vec(),
             settings: SettingsSource::Live(settings),
-            inner: Arc::new(TableInner::new()),
+            inner: Arc::new(TableInner::new(max_live)),
         }
     }
 
@@ -302,13 +335,13 @@ impl ProcessTable {
                 )
                 .expect("the built-in settings resolve"),
             )),
-            inner: Arc::new(TableInner::new()),
+            inner: Arc::new(TableInner::new(MIN_LIVE_PROCESSES)),
         }
     }
 
     /// Starts one tool process inside the current staging directory.
     ///
-    /// One of the instance's [`MAX_LIVE_PROCESSES`] slots is reserved before
+    /// One of the instance's [`live_process_budget`] slots is reserved before
     /// the staging directory or the output file is touched, so concurrent
     /// spawns cannot all pass the cap. The slot is released when the process
     /// stops running, times out, or its handle is released.
@@ -859,6 +892,7 @@ mod tests {
             &Slug::new("probe").unwrap(),
             &[TOOL.to_owned()],
             Arc::new(settings),
+            MIN_LIVE_PROCESSES,
         )
     }
 
@@ -872,6 +906,7 @@ mod tests {
             &Slug::new("probe").unwrap(),
             &[TOOL.to_owned()],
             Arc::new(settings),
+            MIN_LIVE_PROCESSES,
         )
     }
 
@@ -1016,7 +1051,7 @@ mod tests {
         assert!(matches!(state, ProcessState::TimedOut));
         assert_eq!(
             table.inner.slots.available_permits(),
-            MAX_LIVE_PROCESSES,
+            MIN_LIVE_PROCESSES,
             "a timed-out process must release its slot"
         );
     }
@@ -1210,7 +1245,7 @@ mod tests {
     async fn a_fresh_table_grants_every_live_process_slot_once() {
         let table = table(Path::new("/bin/sh"));
         let mut held = Vec::new();
-        for _ in 0..MAX_LIVE_PROCESSES {
+        for _ in 0..MIN_LIVE_PROCESSES {
             held.push(Arc::clone(&table.inner.slots).try_acquire_owned().unwrap());
         }
 
@@ -1218,7 +1253,7 @@ mod tests {
             Arc::clone(&table.inner.slots).try_acquire_owned().is_err(),
             "a fresh table must refuse one live-process slot more than the cap"
         );
-        assert_eq!(held.len(), MAX_LIVE_PROCESSES);
+        assert_eq!(held.len(), MIN_LIVE_PROCESSES);
     }
 
     #[tokio::test]
@@ -1235,7 +1270,7 @@ mod tests {
             .await
             .unwrap();
         let mut held = Vec::new();
-        for _ in 0..MAX_LIVE_PROCESSES - 1 {
+        for _ in 0..MIN_LIVE_PROCESSES - 1 {
             held.push(Arc::clone(&table.inner.slots).try_acquire_owned().unwrap());
         }
         assert!(Arc::clone(&table.inner.slots).try_acquire_owned().is_err());
@@ -1261,7 +1296,7 @@ mod tests {
         std::fs::create_dir_all(&staging).unwrap();
         let table = table(Path::new("/bin/sh"));
         let mut handles = Vec::new();
-        for _ in 0..MAX_LIVE_PROCESSES {
+        for _ in 0..MIN_LIVE_PROCESSES {
             handles.push(
                 table
                     .spawn(
@@ -1278,7 +1313,7 @@ mod tests {
             assert_eq!(
                 table.poll(*handle).await.unwrap(),
                 ProcessState::Running,
-                "the first {MAX_LIVE_PROCESSES} processes must all be live"
+                "the first {MIN_LIVE_PROCESSES} processes must all be live"
             );
         }
 
@@ -1298,7 +1333,7 @@ mod tests {
         }
         assert_eq!(
             table.inner.slots.available_permits(),
-            MAX_LIVE_PROCESSES,
+            MIN_LIVE_PROCESSES,
             "releasing the handles must release their slots"
         );
 
@@ -1317,7 +1352,7 @@ mod tests {
         ));
         assert_eq!(
             table.inner.slots.available_permits(),
-            MAX_LIVE_PROCESSES,
+            MIN_LIVE_PROCESSES,
             "poll must release the slot once the process has exited"
         );
     }
@@ -1386,5 +1421,27 @@ mod tests {
             ProcessState::Running
         ));
         table.kill(under_second).await;
+    }
+
+    #[test]
+    fn the_process_budget_follows_the_instance_limits() {
+        let defaults = crate::instance::InstanceHostConfig::default();
+        assert_eq!(live_process_budget(&defaults), MIN_LIVE_PROCESSES);
+
+        // Two downloads and six searches at once may each hold a process.
+        let raised = crate::instance::InstanceHostConfig {
+            max_concurrent: 2,
+            max_concurrent_searches: 6,
+            ..defaults.clone()
+        };
+        assert_eq!(live_process_budget(&raised), 8);
+
+        // Lower limits never drop the budget below the floor.
+        let lowered = crate::instance::InstanceHostConfig {
+            max_concurrent: 1,
+            max_concurrent_searches: 1,
+            ..defaults
+        };
+        assert_eq!(live_process_budget(&lowered), MIN_LIVE_PROCESSES);
     }
 }
