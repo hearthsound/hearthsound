@@ -24,7 +24,7 @@ Fast-start playback: songs that are still downloading start playing straight awa
 
 - The player reports the quality tier and alignment offset of a replacement file through `track.upgraded`, so listening position stays continuous across the handoff.
 
-## [0.1.7] - 2026-12-21
+## [0.2.0] - 2026-12-22
 
 Scheduled playlist updates: every connected service refreshes its generated playlists on the listener's own schedule, and missing tracks are acquired in the background.
 
