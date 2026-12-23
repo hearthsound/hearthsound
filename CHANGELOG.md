@@ -5,7 +5,9 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.3.1] - 2026-12-23
+
+Fast-start fixes: songs on screen start in about a second, more uploads are recognized, and a song that cannot be fetched says why.
 
 ### Added
 
@@ -16,7 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Fast start accepts another edit of the exact song (same title and artist) when no upload has the requested length; the lossless download still has to match exactly.
-- The Docker image ships yt-dlp 2026.12.12.
+- The Docker image ships yt-dlp 2026.12.12. Update the yt-dlp plugin to 0.4.0, whose downloads start in about a second, and the AcoustID plugin to 0.2.1, which stops quarantining remastered and re-titled copies of the right song.
 
 ### Fixed
 
