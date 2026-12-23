@@ -593,7 +593,7 @@ impl AcquisitionOrchestrator {
         let limits = self.attempt_limits(row)?;
 
         let mut attempts = row.attempts;
-        let mut failure: Option<(FailureReason, Option<String>)> = None;
+        let mut failures = AttemptFailures::default();
         let mut failed_candidates = 0usize;
         for attempt in plan.attempts.iter().take(max_candidates) {
             let Some(instance) = instances.get(attempt.instance_index) else {
@@ -679,9 +679,7 @@ impl AcquisitionOrchestrator {
             {
                 AttemptVerdict::Done(outcome) => return Ok(outcome),
                 AttemptVerdict::Next(reason) => {
-                    if reason.is_some() {
-                        failure = reason;
-                    }
+                    failures.record(reason);
                     // Whatever the rejected candidate left behind must not be
                     // found by the next one.
                     self.clear_staging(row.id).await;
@@ -689,9 +687,7 @@ impl AcquisitionOrchestrator {
                     if failed_candidates >= HOPELESS_FAILED_CANDIDATES
                         && self.fast_start_can_take_over(row.id)
                     {
-                        let (fallback_reason, fallback_detail) = failure
-                            .clone()
-                            .unwrap_or((FailureReason::AllCandidatesFailed, None));
+                        let (fallback_reason, fallback_detail) = failures.outcome();
                         return self
                             .fall_back_to_fast_start(
                                 row,
@@ -704,17 +700,16 @@ impl AcquisitionOrchestrator {
             }
         }
 
-        let (reason, detail) = failure.unwrap_or((FailureReason::AllCandidatesFailed, None));
+        let (reason, detail) = failures.outcome();
         if self.fast_start_can_take_over(row.id) {
             return self
                 .fall_back_to_fast_start(row, reason, detail.as_deref())
                 .await;
         }
-        let quarantined = reason == FailureReason::VerificationFailed
-            && detail
-                .as_deref()
-                .is_some_and(|detail| detail.starts_with("fingerprint mismatch:"));
-        if allow_fresh_search && quarantined {
+        // A copy rejected by its fingerprint quarantined its source, so a
+        // fresh search can find other copies, even when a later copy failed
+        // for another reason.
+        if allow_fresh_search && failures.fingerprint_rejected {
             return self
                 .search_again_after_rejection(row.id, detail.as_deref())
                 .await;
@@ -2257,4 +2252,198 @@ fn safe_join(root: &Path, file: &OutputFile) -> Result<PathBuf, AcquireError> {
         });
     }
     Ok(root.join(reported))
+}
+
+/// What the failed copies of one download plan came to.
+///
+/// A plan tries its copies one after another, and each that does not work out
+/// either was rejected as not being the wanted song (verification) or failed
+/// for another reason (the transfer, the import, a timeout). The failure the
+/// acquisition ends with names both counts, so a run of false rejections is
+/// not hidden behind the last copy's transfer error.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct AttemptFailures {
+    /// How many copies verification rejected.
+    rejected: usize,
+    /// The detail of the last rejection.
+    last_rejection: Option<String>,
+    /// Whether a rejection was a fingerprint mismatch, which quarantined its
+    /// source and makes a fresh search worthwhile.
+    pub(crate) fingerprint_rejected: bool,
+    /// How many copies failed for another reason.
+    failed: usize,
+    /// The reason and detail of the last other failure.
+    last_failure: Option<(FailureReason, Option<String>)>,
+}
+
+impl AttemptFailures {
+    /// Records how one copy ended.
+    ///
+    /// # Parameters
+    ///
+    /// - `failure`: the copy's failure reason and detail, or `None` when it
+    ///   ended without one (it still counts as failed).
+    pub(crate) fn record(&mut self, failure: Option<(FailureReason, Option<String>)>) {
+        match failure {
+            Some((FailureReason::VerificationFailed, detail)) => {
+                self.rejected += 1;
+                if detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.starts_with("fingerprint mismatch:"))
+                {
+                    self.fingerprint_rejected = true;
+                }
+                self.last_rejection = detail;
+            }
+            Some(failure) => {
+                self.failed += 1;
+                self.last_failure = Some(failure);
+            }
+            None => self.failed += 1,
+        }
+    }
+
+    /// Returns the failure the acquisition ends with.
+    ///
+    /// # Returns
+    ///
+    /// - Only rejections: `verification-failed` with the last rejection's
+    ///   detail, followed by how many copies did not match when more than one.
+    /// - Only other failures: the last one's reason and detail, followed by
+    ///   how many copies failed when more than one.
+    /// - Both: `all-candidates-failed`, with a detail that names both counts
+    ///   and the last detail of each.
+    /// - Nothing recorded: `all-candidates-failed` without a detail.
+    pub(crate) fn outcome(&self) -> (FailureReason, Option<String>) {
+        let count_suffix = |detail: Option<&String>, count: usize, what: &str| match detail {
+            Some(detail) if count > 1 => Some(format!("{detail} ({count} copies {what})")),
+            Some(detail) => Some(detail.clone()),
+            None if count > 1 => Some(format!("{count} copies {what}")),
+            None => None,
+        };
+        match (self.rejected, self.failed) {
+            (0, 0) => (FailureReason::AllCandidatesFailed, None),
+            (rejected, 0) => (
+                FailureReason::VerificationFailed,
+                count_suffix(
+                    self.last_rejection.as_ref(),
+                    rejected,
+                    "did not match the song",
+                ),
+            ),
+            (0, failed) => {
+                let (reason, detail) = self
+                    .last_failure
+                    .clone()
+                    .unwrap_or((FailureReason::AllCandidatesFailed, None));
+                (reason, count_suffix(detail.as_ref(), failed, "failed"))
+            }
+            (rejected, failed) => {
+                let rejection = self
+                    .last_rejection
+                    .as_deref()
+                    .map_or_else(String::new, |detail| format!(" (last: {detail})"));
+                let failure = match &self.last_failure {
+                    Some((_, Some(detail))) => format!(" (last: {detail})"),
+                    Some((reason, None)) => format!(" (last: {})", reason.as_str()),
+                    None => String::new(),
+                };
+                (
+                    FailureReason::AllCandidatesFailed,
+                    Some(format!(
+                        "Tried {} copies: {rejected} did not match the song{rejection}; \
+                         {failed} failed{failure}.",
+                        rejected + failed
+                    )),
+                )
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Builds a fingerprint rejection of a named song.
+    fn mismatch(title: &str) -> Option<(FailureReason, Option<String>)> {
+        Some((
+            FailureReason::VerificationFailed,
+            Some(format!(
+                "fingerprint mismatch: identified `{title}` by Sonic Youth"
+            )),
+        ))
+    }
+
+    /// Builds a transfer failure.
+    fn transfer(detail: &str) -> Option<(FailureReason, Option<String>)> {
+        Some((FailureReason::AllCandidatesFailed, Some(detail.to_owned())))
+    }
+
+    #[test]
+    fn a_single_rejection_keeps_its_detail() {
+        let mut failures = AttemptFailures::default();
+        failures.record(mismatch("Teen Age Riot"));
+        assert_eq!(
+            failures.outcome(),
+            (
+                FailureReason::VerificationFailed,
+                Some("fingerprint mismatch: identified `Teen Age Riot` by Sonic Youth".to_owned())
+            )
+        );
+        assert!(failures.fingerprint_rejected);
+    }
+
+    #[test]
+    fn several_rejections_say_how_many_did_not_match() {
+        let mut failures = AttemptFailures::default();
+        for _ in 0..3 {
+            failures.record(mismatch("Teen Age Riot"));
+        }
+        let (reason, detail) = failures.outcome();
+        assert_eq!(reason, FailureReason::VerificationFailed);
+        assert_eq!(
+            detail.as_deref(),
+            Some(
+                "fingerprint mismatch: identified `Teen Age Riot` by Sonic Youth \
+                 (3 copies did not match the song)"
+            )
+        );
+    }
+
+    #[test]
+    fn rejections_followed_by_a_transfer_error_name_both() {
+        let mut failures = AttemptFailures::default();
+        failures.record(mismatch("Teen Age Riot"));
+        failures.record(mismatch("Teen Age Riot"));
+        failures.record(transfer("Transfer rejected: File not shared."));
+        let (reason, detail) = failures.outcome();
+        assert_eq!(reason, FailureReason::AllCandidatesFailed);
+        assert_eq!(
+            detail.as_deref(),
+            Some(
+                "Tried 3 copies: 2 did not match the song (last: fingerprint mismatch: \
+                 identified `Teen Age Riot` by Sonic Youth); 1 failed (last: Transfer \
+                 rejected: File not shared.)."
+            )
+        );
+        assert!(
+            failures.fingerprint_rejected,
+            "a fresh search still follows the quarantining rejections"
+        );
+    }
+
+    #[test]
+    fn transfer_errors_alone_keep_their_reason_and_count() {
+        let mut failures = AttemptFailures::default();
+        failures.record(transfer("Transfer rejected: File not shared."));
+        failures.record(None);
+        let (reason, detail) = failures.outcome();
+        assert_eq!(reason, FailureReason::AllCandidatesFailed);
+        assert_eq!(
+            detail.as_deref(),
+            Some("Transfer rejected: File not shared. (2 copies failed)")
+        );
+        assert!(!failures.fingerprint_rejected);
+    }
 }

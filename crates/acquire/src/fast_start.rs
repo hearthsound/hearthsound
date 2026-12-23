@@ -591,6 +591,7 @@ impl AcquisitionOrchestrator {
                         &context,
                         &excluded,
                         self.stop_signal(session.id),
+                        false,
                     )
                     .await?;
                 (found.candidates, Some(found.summary))
@@ -734,6 +735,7 @@ impl AcquisitionOrchestrator {
                                 &context,
                                 &excluded,
                                 self.stop_signal(session.id),
+                                false,
                             )
                             .await?
                             .candidates,

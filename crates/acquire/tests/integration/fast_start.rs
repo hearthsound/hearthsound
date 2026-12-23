@@ -10,6 +10,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use hearthsound_acquire::orchestrator::{AcquireOutcome, AcquireRequest};
+use hearthsound_acquire::prewarm::PrewarmScope;
 use hearthsound_core::events::ServerEvent;
 use hearthsound_core::{AcquisitionState, EntityId, Priority, QualityTier};
 use hearthsound_media::handoff::HandoffSignal;
@@ -17,8 +18,8 @@ use hearthsound_test_support::audio::{AudioFixture, AudioFormat, Signal};
 use serde_json::{Value, json};
 
 use crate::common::{
-    Env, InstanceLimits, WAIT_POLL_INTERVAL, WAIT_TIMEOUT, candidate, config, one_candidate,
-    wait_for_events,
+    Env, INSTANCE, InstanceLimits, WAIT_POLL_INTERVAL, WAIT_TIMEOUT, candidate, config,
+    one_candidate, wait_for_events,
 };
 
 /// The environment that turns fast start on for the `fast` instance.
@@ -478,6 +479,72 @@ async fn fast_start_stays_off_by_default() {
 }
 
 #[tokio::test]
+async fn a_prewarm_is_skipped_once_the_hourly_searches_are_used_up() {
+    let env = Env::new(
+        fast_config(40_000, "fast.flac", "fast.done"),
+        InstanceLimits {
+            searches_per_hour: 1,
+            ..InstanceLimits::default()
+        },
+        &[
+            ("HEARTHSOUND__ACQUISITION__FAST_START__ENABLED", "true"),
+            ("HEARTHSOUND__ACQUISITION__FAST_START__INSTANCE", INSTANCE),
+            ("HEARTHSOUND__ACQUISITION__FAST_START__WHEN", "always"),
+        ],
+    )
+    .await;
+    let first = env.remote_track("First Song", "Hello Artist").await;
+    let second = env.remote_track("Second Song", "Hello Artist").await;
+    env.start();
+
+    // The first prewarm spends the instance's only search of the hour.
+    assert_eq!(
+        env.orchestrator
+            .prewarm(&[first], PrewarmScope::Focus)
+            .await
+            .unwrap(),
+        1
+    );
+    wait_for("the first prewarm searched", || async {
+        env.searches_started(INSTANCE).await == 1
+    })
+    .await;
+
+    // The second is skipped without reaching the backend, and dropped, so a
+    // later request may ask for it again.
+    assert_eq!(
+        env.orchestrator
+            .prewarm(&[second], PrewarmScope::Focus)
+            .await
+            .unwrap(),
+        1
+    );
+    wait_for("the skipped prewarm can be asked for again", || async {
+        env.orchestrator
+            .prewarm(&[second], PrewarmScope::Focus)
+            .await
+            .unwrap()
+            == 1
+    })
+    .await;
+    assert_eq!(
+        env.searches_started(INSTANCE).await,
+        1,
+        "a prewarm over the budget must not reach the backend"
+    );
+
+    // A play still searches: a listener is waiting for it.
+    env.orchestrator
+        .request(AcquireRequest::new(second, Priority::Play, "play"))
+        .await
+        .unwrap();
+    wait_for("the play searched over the spent budget", || async {
+        env.searches_started(INSTANCE).await >= 2
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_prewarmed_track_starts_its_fast_start_without_searching_again() {
     let env = Env::new(
         quality_config(40_000, "quality.done"),
@@ -492,13 +559,22 @@ async fn a_prewarmed_track_starts_its_fast_start_without_searching_again() {
     env.start();
 
     // The track is shown to a listener before anyone presses play.
-    assert_eq!(env.orchestrator.prewarm(&[track]).await.unwrap(), 1);
+    assert_eq!(
+        env.orchestrator
+            .prewarm(&[track], PrewarmScope::Focus)
+            .await
+            .unwrap(),
+        1
+    );
     wait_for("the prewarm searched the fast-start instance", || async {
         env.searches_started("fast").await == 1
     })
     .await;
     assert_eq!(
-        env.orchestrator.prewarm(&[track]).await.unwrap(),
+        env.orchestrator
+            .prewarm(&[track], PrewarmScope::Focus)
+            .await
+            .unwrap(),
         0,
         "a track already being resolved is not searched twice"
     );

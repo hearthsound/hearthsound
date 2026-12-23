@@ -39,18 +39,24 @@ pub const SEARCH_BURST: u32 = 10;
 
 /// One instance's search budget.
 ///
-/// The semaphore bounds how many searches run at once and the limiter bounds how
-/// many start per hour. The limiter is only consulted for `queue`, `background`
-/// and `upgrade` searches; a `play` or `next` search is limited by the
-/// semaphore alone, because a user is waiting and the account's search rate is
-/// protected by throttling the bulk work instead. Prewarm searches, which a
-/// listener looking at the screen causes, skip the limiter like a `play`
-/// search, and hold at most one search slot fewer than the instance allows,
-/// so a listener who presses play always finds a slot.
+/// The slots bound how many searches run at once and the limiter bounds how
+/// many start per hour. Every search spends from the limiter, so the
+/// configured `searchesPerHour` is what the backend sees, but not every search
+/// waits for it:
+///
+/// - a `play` or `next` search, which a listener waits on, spends a token when
+///   one is left and starts regardless, and is first in line for a search slot
+///   (it queues as an interactive waiter, so a slot that frees up is its own);
+/// - a prewarm search spends a token or is skipped when none is left, and
+///   takes a slot only when no interactive search waits; at most one search
+///   slot fewer than the instance allows runs prewarms;
+/// - `queue`, `background` and `upgrade` searches wait for a token, then for
+///   a slot no interactive search waits for.
 #[derive(Clone)]
 pub(crate) struct SearchBudget {
-    /// How many searches may run at once.
-    pub(crate) searches: Arc<Semaphore>,
+    /// How many searches may run at once; a waiting interactive search is
+    /// served first.
+    pub(crate) searches: Arc<InstanceSlots>,
     /// How many searches may start per hour, with a burst of [`SEARCH_BURST`].
     pub(crate) hourly: Arc<DefaultDirectRateLimiter>,
     /// How many prewarm searches may run at once: one fewer than `searches`
@@ -78,7 +84,7 @@ impl SearchBudget {
         let burst =
             NonZeroU32::new(SEARCH_BURST.min(searches_per_hour.max(1))).unwrap_or(NonZeroU32::MIN);
         SearchBudget {
-            searches: Arc::new(Semaphore::new(permits)),
+            searches: InstanceSlots::new(max_concurrent_searches),
             prewarms: Arc::new(Semaphore::new(permits.saturating_sub(1).max(1))),
             hourly: Arc::new(RateLimiter::direct(
                 Quota::per_hour(per_hour).allow_burst(burst),

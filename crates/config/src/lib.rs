@@ -484,6 +484,10 @@ pub mod keys {
     /// Milliseconds between two polls of a running search.
     pub const ACQUISITION_SEARCH_POLL_INTERVAL_MS: SettingKey<i64> =
         SettingKey::new("acquisition.search_poll_interval_ms");
+    /// Longest one acquisition instance's search may run, in seconds, before
+    /// the server uses what it found so far.
+    pub const ACQUISITION_SEARCH_TIMEOUT_SECS: SettingKey<i64> =
+        SettingKey::new("acquisition.search_timeout_secs");
     /// Milliseconds between two size checks of a downloaded file before import.
     pub const ACQUISITION_COMPLETION_CHECK_INTERVAL_MS: SettingKey<i64> =
         SettingKey::new("acquisition.completion_check_interval_ms");
@@ -515,10 +519,14 @@ pub mod keys {
     /// `if_eta_exceeds`.
     pub const ACQUISITION_FAST_START_ETA_THRESHOLD_SECS: SettingKey<i64> =
         SettingKey::new("acquisition.fast_start.eta_threshold_secs");
-    /// Whether tracks a listener is about to play have their fast-start video
-    /// resolved ahead of time.
+    /// Whether the song a listener points at has its fast-start video resolved
+    /// before play is pressed.
     pub const ACQUISITION_FAST_START_PREWARM: SettingKey<bool> =
         SettingKey::new("acquisition.fast_start.prewarm");
+    /// Whether every song shown in a list is prewarmed, not only the one the
+    /// listener points at; a user may set it for themselves.
+    pub const ACQUISITION_FAST_START_PREWARM_LISTS: SettingKey<bool> =
+        SettingKey::new("acquisition.fast_start.prewarm_lists");
 
     /// Whether upcoming queue items are prefetched.
     pub const PREFETCH_ENABLED: SettingKey<bool> = SettingKey::new("prefetch.enabled");
@@ -963,6 +971,12 @@ impl SettingsRegistry {
                     "Milliseconds between two polls of a running search",
                 ),
                 def(
+                    keys::ACQUISITION_SEARCH_TIMEOUT_SECS,
+                    SettingKind::Integer { min: 1, max: 600 },
+                    SettingValue::Integer(60),
+                    "Longest one source's search may run, in seconds, before the results found so far are used",
+                ),
+                def(
                     keys::ACQUISITION_COMPLETION_CHECK_INTERVAL_MS,
                     SettingKind::Integer {
                         min: 10,
@@ -1034,7 +1048,13 @@ impl SettingsRegistry {
                     keys::ACQUISITION_FAST_START_PREWARM,
                     SettingKind::Bool,
                     SettingValue::Bool(true),
-                    "Whether the fast-start video of tracks shown to a listener is resolved before they press play, so playback starts in under a second; applies only while fast start is enabled",
+                    "Whether the fast-start video of the song a listener points at is resolved before they press play, so playback starts in under a second; applies only while fast start is enabled",
+                ),
+                user_def(
+                    keys::ACQUISITION_FAST_START_PREWARM_LISTS,
+                    SettingKind::Bool,
+                    SettingValue::Bool(false),
+                    "Whether every song shown in a list is prewarmed, not only the one the listener points at; each prewarm spends one of the source's hourly searches",
                 ),
                 def(
                     keys::TOOLS_YT_DLP_PATH,

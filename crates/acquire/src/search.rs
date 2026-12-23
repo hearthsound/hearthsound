@@ -3,10 +3,11 @@
 //! The search stage turns a `searching` acquisition into the ordered list of
 //! candidates its download stage should try. It walks the acquisition layer in
 //! the order the administrator assigned, skips an instance that does not
-//! advertise the `track` granularity, waits for that instance's search slot and,
-//! for bulk work, for its hourly token, and then polls the search until it
-//! completes, the plugin call deadline passes, or an interactive request already
-//! has a candidate it can use.
+//! advertise the `track` granularity, spends one of that instance's hourly
+//! searches (bulk work waits for one, a listener's search does not), takes a
+//! search slot (a listener's search first), and then polls the search until it
+//! completes, `acquisition.search_timeout_secs` passes, or an interactive
+//! request already has a candidate it can use.
 //!
 //! Candidates are scored and ordered here, in the core: a plugin reports raw
 //! candidates and never ranks them. When nothing can be tried the acquisition
@@ -17,14 +18,14 @@
 //! when the acquisition is cancelled is cancelled on the backend instead and
 //! ends the stage without a failure.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use hearthsound_config::keys;
 use hearthsound_core::providers::{
-    AcquisitionContext, AcquisitionProvider, AcquisitionQuery, Candidate, ExternalId, ISRC,
-    MB_RELEASE, MB_RELEASE_GROUP, SearchState, UPC, WantedTrack,
+    AcquisitionContext, AcquisitionProvider, AcquisitionQuery, Candidate, CandidateFile,
+    ExternalId, ISRC, MB_RELEASE, MB_RELEASE_GROUP, SearchState, UPC, WantedTrack,
 };
 use hearthsound_core::{
     AcquisitionState, EntityId, EntityKind, FailureReason, Granularity, Layer, Priority,
@@ -38,7 +39,7 @@ use tokio::time::Instant;
 use crate::blocklist::BlockedFile;
 use crate::error::AcquireError;
 use crate::orchestrator::AcquisitionOrchestrator;
-use crate::profile::QualityProfile;
+use crate::profile::{QualityProfile, file_format, quality_tier};
 use crate::repo::{self, AcquisitionRow};
 use crate::score::{MatchOutcome, MatchTarget, candidate_name, score_candidate};
 use crate::select::{
@@ -90,6 +91,9 @@ pub(crate) struct FastSearch {
     /// Whether the instance could not be searched at all, as opposed to
     /// answering without a usable candidate.
     pub(crate) backend_failed: bool,
+    /// Whether a prewarm search was skipped because the instance's hourly
+    /// searches were spent.
+    pub(crate) budget_spent: bool,
 }
 
 impl AcquisitionOrchestrator {
@@ -188,14 +192,19 @@ impl AcquisitionOrchestrator {
             selection,
             album_tracks: Vec::new(),
             poll_interval,
+            search_timeout: self.search_timeout()?,
+            pacing: Pacing::Wait,
             instances: Vec::new(),
             slots: Vec::new(),
             reported: HashSet::new(),
             excluded: HashSet::new(),
+            quarantined: HashMap::new(),
             backend_failed: false,
+            budget_spent: false,
             cancelled: false,
             stop: self.stop_signal(row.id),
         };
+        run.pacing = Pacing::for_interactive(run.interactive());
         for instance in self.registry().layers(Layer::Acquisition) {
             if self.fast_start_instance(row.id) == Some(instance.id()) {
                 tracing::debug!(
@@ -371,6 +380,10 @@ impl AcquisitionOrchestrator {
     /// [`FAST_START_POLL`](crate::fast_start::FAST_START_POLL), because a
     /// listener is waiting for its first candidate.
     ///
+    /// The query names no preferred format: any playable copy will do and the
+    /// quickest wins, which is how a plugin that can trade speed for quality
+    /// (yt-dlp's player clients) knows to pick speed.
+    ///
     /// # Parameters
     ///
     /// - `track_id`: the track to search for.
@@ -379,11 +392,14 @@ impl AcquisitionOrchestrator {
     /// - `excluded`: source keys and file names of candidates the session
     ///   already tried, which the search drops like quarantined files.
     /// - `stop`: the signal that cancels the search.
+    /// - `prewarm`: whether the search prewarms a track nobody pressed yet; it
+    ///   is then skipped when the instance's hourly searches are spent, and
+    ///   leaves a freed search slot to a listener's search.
     ///
     /// # Returns
     ///
     /// The candidates in the order to try them, best first; empty when the
-    /// search found nothing or was cancelled.
+    /// search found nothing, was cancelled, or was skipped for the budget.
     ///
     /// # Errors
     ///
@@ -396,11 +412,13 @@ impl AcquisitionOrchestrator {
         context: &AcquisitionContext,
         excluded: &HashSet<BlockedFile>,
         stop: Arc<Notify>,
+        prewarm: bool,
     ) -> Result<FastSearch, AcquireError> {
         let profile = QualityProfile::fast_start();
-        let (selection, query, _) = self
+        let (selection, mut query, _) = self
             .track_search_inputs(track_id, Priority::Play, profile.clone())
             .await?;
+        query.preferred_formats = Vec::new();
         let mut selection = selection;
         if let Selection::Track(request) = &mut selection {
             request.class = RequestClass::Interactive;
@@ -417,20 +435,29 @@ impl AcquisitionOrchestrator {
             selection,
             album_tracks: Vec::new(),
             poll_interval: crate::fast_start::FAST_START_POLL,
+            search_timeout: self.search_timeout()?,
+            pacing: if prewarm {
+                Pacing::SkipWhenSpent
+            } else {
+                Pacing::Spend
+            },
             instances: Vec::new(),
             slots: Vec::new(),
             reported: HashSet::new(),
             excluded: excluded.clone(),
+            quarantined: HashMap::new(),
             backend_failed: false,
+            budget_spent: false,
             cancelled: false,
             stop,
         };
         run.run_instance(instance).await;
-        if run.cancelled {
+        if run.cancelled || run.budget_spent {
             return Ok(FastSearch {
                 candidates: Vec::new(),
                 summary: String::new(),
                 backend_failed: false,
+                budget_spent: run.budget_spent,
             });
         }
         let candidates = match run.plan() {
@@ -446,7 +473,27 @@ impl AcquisitionOrchestrator {
             candidates,
             summary,
             backend_failed: run.backend_failed,
+            budget_spent: false,
         })
+    }
+
+    /// Reads how long one instance's search may run.
+    ///
+    /// # Returns
+    ///
+    /// `acquisition.search_timeout_secs` as a duration.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AcquireError`] when the setting cannot be read.
+    fn search_timeout(&self) -> Result<Duration, AcquireError> {
+        let secs = self
+            .settings()
+            .current()
+            .get(keys::ACQUISITION_SEARCH_TIMEOUT_SECS)?;
+        Ok(Duration::from_secs(
+            u64::try_from(secs.max(1)).unwrap_or(60),
+        ))
     }
 
     /// Runs the search stage of an album-granular acquisition.
@@ -564,14 +611,19 @@ impl AcquisitionOrchestrator {
             selection: Selection::Album(Box::new(request)),
             album_tracks: tracks,
             poll_interval,
+            search_timeout: self.search_timeout()?,
+            pacing: Pacing::Wait,
             instances: Vec::new(),
             slots: Vec::new(),
             reported: HashSet::new(),
             excluded: HashSet::new(),
+            quarantined: HashMap::new(),
             backend_failed: false,
+            budget_spent: false,
             cancelled: false,
             stop: self.stop_signal(row.id),
         };
+        run.pacing = Pacing::for_interactive(run.interactive());
         for instance in self.registry().layers(Layer::Acquisition) {
             run.run_instance(&instance).await;
             if run.cancelled {
@@ -681,6 +733,11 @@ struct LayerSearch<'a> {
     /// How long to wait between two polls of a running search
     /// (`acquisition.search_poll_interval_ms`).
     poll_interval: Duration,
+    /// How long one instance's search may run
+    /// (`acquisition.search_timeout_secs`).
+    search_timeout: Duration,
+    /// How the run spends each instance's hourly searches.
+    pacing: Pacing,
     /// The instances that were searched, in layer order.
     instances: Vec<Arc<RegistryInstance>>,
     /// The candidates accumulated so far.
@@ -691,12 +748,45 @@ struct LayerSearch<'a> {
     /// Source keys and file names this run drops on top of the quarantined
     /// ones: the candidates a fast-start session already tried.
     excluded: HashSet<BlockedFile>,
+    /// How many candidates each instance (by index) offered whose every file
+    /// was quarantined or excluded, for the summary.
+    quarantined: HashMap<usize, usize>,
     /// Whether an instance could not be searched at all.
     backend_failed: bool,
+    /// Whether a prewarm skipped an instance whose hourly searches were spent.
+    budget_spent: bool,
     /// Whether the acquisition was cancelled, which ends the run.
     cancelled: bool,
     /// Wakes the run when the acquisition is cancelled.
     stop: Arc<Notify>,
+}
+
+/// How a search spends an instance's hourly searches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pacing {
+    /// Waits for a token, then for a slot no listener waits for: bulk work.
+    Wait,
+    /// Spends a token when one is left and starts regardless, first in line
+    /// for a slot: a listener is waiting.
+    Spend,
+    /// Spends a token, or skips the instance when none is left, and takes a
+    /// slot only when no listener waits: a prewarm.
+    SkipWhenSpent,
+}
+
+impl Pacing {
+    /// Returns the pacing of a quality search.
+    ///
+    /// # Parameters
+    ///
+    /// - `interactive`: whether a listener waits for the search.
+    fn for_interactive(interactive: bool) -> Pacing {
+        if interactive {
+            Pacing::Spend
+        } else {
+            Pacing::Wait
+        }
+    }
 }
 
 /// Which selection rules a layer search applies.
@@ -759,10 +849,10 @@ impl LayerSearch<'_> {
     /// Describes, in plain words, what each searched instance offered.
     ///
     /// A search that ends without a candidate to try records this as the
-    /// failure detail, so the listener learns where the server looked and how
-    /// close the nearest result came. An instance with results whose best
-    /// match was good enough was held back by the quality profile or by an
-    /// earlier failed copy, and says so.
+    /// failure detail, so the listener learns where the server looked, how
+    /// close the nearest result came and what kept the matching copies out
+    /// (the quality profile's minimum, or an earlier failed copy of the same
+    /// file).
     ///
     /// # Returns
     ///
@@ -770,7 +860,11 @@ impl LayerSearch<'_> {
     /// `Searched yt-dlp: found 5, none close enough (closest: "A - B", 72% alike).`
     fn summary(&self) -> String {
         if self.instances.is_empty() {
-            return "No source could be searched.".to_owned();
+            return if self.budget_spent {
+                "The source's searches for this hour are used up.".to_owned()
+            } else {
+                "No source could be searched.".to_owned()
+            };
         }
         let request = match &self.selection {
             Selection::Track(request) => Some(request),
@@ -788,36 +882,23 @@ impl LayerSearch<'_> {
                     .filter(|slot| slot.instance_index == index)
                     .map(|slot| &slot.candidate)
                     .collect();
-                let count = offered.len();
-                if count == 0 {
-                    return format!("{name}: found nothing");
-                }
-                let Some(request) = request else {
-                    return format!("{name}: found {count}, none usable");
+                let skipped = self.quarantined.get(&index).copied().unwrap_or(0);
+                let found = match request {
+                    _ if offered.is_empty() && skipped > 0 => {
+                        return format!(
+                            "{name}: {} skipped after earlier failed downloads",
+                            copies(skipped)
+                        );
+                    }
+                    _ if offered.is_empty() => "found nothing".to_owned(),
+                    Some(request) => describe_offer(request, &offered),
+                    None => format!("found {}, none usable", offered.len()),
                 };
-                let closest = offered
-                    .iter()
-                    .filter_map(
-                        |candidate| match score_candidate(&request.target, candidate) {
-                            MatchOutcome::Matched(score) => Some((score.total, *candidate)),
-                            MatchOutcome::DurationMismatch => None,
-                        },
-                    )
-                    .max_by(|left, right| left.0.total_cmp(&right.0));
-                match closest {
-                    None => format!("{name}: found {count}, none of the right length"),
-                    Some((total, candidate)) if total >= request.min_match_score => format!(
-                        "{name}: found {count}, but the best match, \"{}\", was ruled out by \
-                         the quality profile or an earlier failed copy",
-                        shown_name(candidate)
-                    ),
-                    Some((total, candidate)) => format!(
-                        "{name}: found {count}, none close enough (closest: \"{}\", {:.0}% \
-                         alike)",
-                        shown_name(candidate),
-                        // Rounded down, so a near miss never reads as the
-                        // threshold it missed.
-                        (total * 100.0).floor()
+                match skipped {
+                    0 => format!("{name}: {found}"),
+                    n => format!(
+                        "{name}: {found}; {} more skipped after earlier failed downloads",
+                        copies(n)
                     ),
                 }
             })
@@ -851,9 +932,11 @@ impl LayerSearch<'_> {
     /// Searches one instance of the layer, if it can search the granularity.
     ///
     /// An instance that does not advertise the run's granularity is skipped.
-    /// Bulk work waits for the instance's hourly token before it takes a search
+    /// The search then spends one of the instance's hourly searches as its
+    /// [`Pacing`] says - bulk work waits for one before it takes a search
     /// slot, so a throttled search can never block an interactive one that is
-    /// waiting for the same slot.
+    /// waiting for the same slot, and a prewarm that finds none left does not
+    /// search at all - and takes a search slot, a listener's search first.
     ///
     /// # Parameters
     ///
@@ -888,14 +971,30 @@ impl LayerSearch<'_> {
         }
 
         let budget = self.orchestrator.search_budgets().search_budget(instance);
-        if !self.interactive() {
-            budget.hourly.until_ready().await;
+        match self.pacing {
+            Pacing::Wait => budget.hourly.until_ready().await,
+            // A listener is waiting: the search spends a token when one is
+            // left, and over the budget it still runs.
+            Pacing::Spend => {
+                let _ = budget.hourly.check();
+            }
+            Pacing::SkipWhenSpent => {
+                if budget.hourly.check().is_err() {
+                    tracing::info!(
+                        instance = instance.slug().as_str(),
+                        "skipped a prewarm search: the instance's searches for this hour are used up"
+                    );
+                    self.budget_spent = true;
+                    return;
+                }
+            }
         }
-        let Ok(_search_slot) = Arc::clone(&budget.searches).acquire_owned().await else {
-            // The semaphore is never closed; this arm exists so a closed budget
-            // cannot panic the pipeline.
-            self.backend_failed = true;
-            return;
+        let _search_slot = match self.pacing {
+            Pacing::Spend => {
+                let waiter = budget.searches.queue_interactive();
+                budget.searches.acquire(Some(waiter)).await
+            }
+            Pacing::Wait | Pacing::SkipWhenSpent => budget.searches.acquire(None).await,
         };
 
         let index = self.instances.len();
@@ -938,8 +1037,7 @@ impl LayerSearch<'_> {
         index: usize,
         blocked: &HashSet<BlockedFile>,
     ) -> Result<(), bool> {
-        let deadline = Instant::now()
-            + Duration::from_millis(u64::from(instance.manifest().resources.call_timeout_ms));
+        let deadline = Instant::now() + self.search_timeout;
         let token = match provider.start_search(&self.context, &self.query).await {
             Ok(token) => token,
             Err(error) => {
@@ -1046,6 +1144,7 @@ impl LayerSearch<'_> {
                         candidate = candidate_name(&candidate),
                         "dropped a candidate whose every file is quarantined"
                     );
+                    *self.quarantined.entry(index).or_default() += 1;
                     continue;
                 }
             }
@@ -1191,6 +1290,114 @@ fn shown_name(candidate: &Candidate) -> &str {
         candidate_name(candidate)
     } else {
         candidate.title.as_str()
+    }
+}
+
+/// Names a count of copies, such as `1 copy` or `3 copies`.
+fn copies(count: usize) -> String {
+    if count == 1 {
+        "1 copy".to_owned()
+    } else {
+        format!("{count} copies")
+    }
+}
+
+/// Says why none of the copies one instance offered made the plan.
+///
+/// The copies are judged the way the selection judged them: by their length,
+/// by how close their names come to the wanted track, and then by the quality
+/// profile's minimum. When no copy matches the song, the closest one is named
+/// with how alike it is; when copies match but their quality is too low, the
+/// minimum and one such copy's format, bitrate and tier are named.
+///
+/// # Parameters
+///
+/// - `request`: the selection the copies were judged by.
+/// - `offered`: the copies the instance offered that were not quarantined;
+///   never empty.
+///
+/// # Returns
+///
+/// A clause such as `found 5; 4 matching the song are below the quality
+/// profile's minimum, lossy-mid ("A" is m4a at 130 kbps, lossy-low)`.
+fn describe_offer(request: &SelectionRequest, offered: &[&Candidate]) -> String {
+    let count = offered.len();
+    let mut matching: Vec<&Candidate> = Vec::new();
+    let mut closest: Option<(f64, &Candidate)> = None;
+    for &candidate in offered {
+        let MatchOutcome::Matched(score) = score_candidate(&request.target, candidate) else {
+            continue;
+        };
+        if score.is_accepted(request.min_match_score)
+            || (request.accept_exact_names && score.names_match_exactly())
+        {
+            matching.push(candidate);
+        } else if closest.is_none_or(|(total, _)| score.total > total) {
+            closest = Some((score.total, candidate));
+        }
+    }
+    if matching.is_empty() {
+        return match closest {
+            None => format!("found {count}, none of the right length"),
+            Some((total, candidate)) => format!(
+                "found {count}, none close enough (closest: \"{}\", {:.0}% alike)",
+                shown_name(candidate),
+                // Rounded down, so a near miss never reads as the threshold
+                // it missed.
+                (total * 100.0).floor()
+            ),
+        };
+    }
+    let below: Vec<(&Candidate, &CandidateFile, QualityTier)> = matching
+        .iter()
+        .filter_map(|&candidate| {
+            let file = candidate.files.first()?;
+            let tier = quality_tier(file)?;
+            (!request.profile.meets_minimum(tier)).then_some((candidate, file, tier))
+        })
+        .collect();
+    let unknown = matching
+        .iter()
+        .filter(|candidate| candidate.files.first().and_then(quality_tier).is_none())
+        .count();
+    let unknown_clause = match unknown {
+        0 => String::new(),
+        n => format!("; {} of a quality the server cannot tell", copies(n)),
+    };
+    match below.first() {
+        Some((candidate, file, tier)) => format!(
+            "found {count}; {} matching the song {} below the quality profile's minimum, {} \
+             (\"{}\" is {}){unknown_clause}",
+            below.len(),
+            if below.len() == 1 { "is" } else { "are" },
+            request.profile.minimum.as_str(),
+            shown_name(candidate),
+            describe_file(file, *tier)
+        ),
+        None if unknown > 0 => format!(
+            "found {count}; {} matching the song {} of a quality the server cannot tell",
+            unknown,
+            if unknown == 1 { "is" } else { "are" }
+        ),
+        None => format!("found {count}, none usable"),
+    }
+}
+
+/// Describes a candidate file's format, bitrate and quality tier.
+///
+/// # Parameters
+///
+/// - `file`: the file to describe.
+/// - `tier`: the tier the file was rated.
+///
+/// # Returns
+///
+/// Words such as `m4a at 130 kbps, lossy-low`.
+fn describe_file(file: &CandidateFile, tier: QualityTier) -> String {
+    let format = file_format(file).unwrap_or_else(|| "an unknown format".to_owned());
+    match file.bitrate_kbps.filter(|kbps| *kbps > 0) {
+        Some(kbps) => format!("{format} at {kbps} kbps, {}", tier.as_str()),
+        None => format!("{format}, {}", tier.as_str()),
     }
 }
 

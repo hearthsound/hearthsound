@@ -21,10 +21,11 @@ use hearthsound_acquire::AcquireError;
 use hearthsound_acquire::orchestrator::{
     AcquireOutcome, AcquireRequest, AcquisitionOrchestrator, AlbumAcquireRequest,
 };
-use hearthsound_acquire::prewarm::PREWARM_MAX_TRACKS;
+use hearthsound_acquire::prewarm::{PREWARM_MAX_TRACKS, PrewarmScope};
 use hearthsound_acquire::repo::{
     AcquisitionRow, LedgerQuery, LedgerWindow, active_for_tracks, latest_for_tracks,
 };
+use hearthsound_config::keys;
 use hearthsound_core::{
     AcquisitionState, EntityId, EntityKind, FailureReason, IdPrefix, Layer, Priority,
 };
@@ -311,7 +312,7 @@ pub async fn hs_acquire(call: Call) -> Encoded {
 }
 
 /// Answers `hsPrewarm`: resolves the fast-start video of tracks a listener
-/// sees, so pressing play on one of them starts in under a second.
+/// is about to play, so pressing play on one of them starts in under a second.
 ///
 /// Only the first [`PREWARM_MAX_TRACKS`] ids are considered; each resolves
 /// through the catalog layer's redirects, and ids that name no track are
@@ -321,20 +322,24 @@ pub async fn hs_acquire(call: Call) -> Encoded {
 /// # Parameters
 ///
 /// - `call`: the authenticated call. `id` may be repeated and names tracks;
-///   the request must carry `hearthsound=1`, and the account must hold
-///   `can_acquire`.
+///   `scope` is `focus` (the default: the listener points at the tracks) or
+///   `list` (the tracks are songs a list shows). A `list` request is honored
+///   only when the caller's `acquisition.fast_start.prewarm_lists` is on, and
+///   queues nothing otherwise. The request must carry `hearthsound=1`, and
+///   the account must hold `can_acquire`.
 ///
 /// # Returns
 ///
 /// An envelope carrying `prewarm.queued`, the number of searches started; it
-/// is 0 when fast start or prewarming is disabled, and for tracks that are
+/// is 0 when fast start or prewarming is disabled, for a `list` request of a
+/// listener who did not turn list prewarming on, and for tracks that are
 /// stored, being acquired, cooling down or already resolved.
 ///
 /// # Errors
 ///
 /// Answers Subsonic error 70 when the request does not carry `hearthsound=1`,
 /// error 10 when it names no id, error 50 when the account may not acquire,
-/// and a generic error when a track cannot be read.
+/// and a generic error for an unknown `scope` or when a track cannot be read.
 pub async fn hs_prewarm(call: Call) -> Encoded {
     if !call.vendor_enabled() {
         return call.encode(Response::failed(SubsonicError::not_found()));
@@ -347,6 +352,25 @@ pub async fn hs_prewarm(call: Call) -> Encoded {
         return call.encode(Response::failed(
             SubsonicError::not_authorized().with_reason(FailureReason::PermissionDenied.as_str()),
         ));
+    }
+    let scope = match call
+        .get("scope")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        None => PrewarmScope::Focus,
+        Some(value) => match PrewarmScope::parse(value) {
+            Some(scope) => scope,
+            None => {
+                return call.encode(Response::failed(SubsonicError::new(
+                    codes::GENERIC,
+                    "The `scope` parameter must be focus or list.",
+                )));
+            }
+        },
+    };
+    if scope == PrewarmScope::List && !prewarms_lists(&call).await {
+        return call.encode(Response::ok().member("prewarm", Object::new().set("queued", 0_i64)));
     }
     let state = call.state();
     let Some(orchestrator) = state.acquisitions() else {
@@ -367,7 +391,7 @@ pub async fn hs_prewarm(call: Call) -> Encoded {
             Err(error) => return call.encode(Response::failed(catalog::failure(&error))),
         }
     }
-    match orchestrator.prewarm(&tracks).await {
+    match orchestrator.prewarm(&tracks, scope).await {
         Ok(queued) => call.encode(Response::ok().member(
             "prewarm",
             Object::new().set("queued", i64::try_from(queued).unwrap_or(i64::MAX)),
@@ -375,6 +399,42 @@ pub async fn hs_prewarm(call: Call) -> Encoded {
         Err(error) => {
             tracing::warn!(%error, "a prewarm request could not read its tracks");
             call.encode(Response::failed(SubsonicError::generic()))
+        }
+    }
+}
+
+/// Returns whether the caller turned on prewarming every song of a list.
+///
+/// # Parameters
+///
+/// - `call`: the authenticated call.
+///
+/// # Returns
+///
+/// The caller's `acquisition.fast_start.prewarm_lists` override, or the
+/// server-wide value when the caller has none. An override that cannot be
+/// read counts as off, since list prewarming spends the source's searches.
+async fn prewarms_lists(call: &Call) -> bool {
+    let user = call.principal().user_id.uuid();
+    match call
+        .state()
+        .user_settings()
+        .get_typed(user, keys::ACQUISITION_FAST_START_PREWARM_LISTS)
+        .await
+    {
+        Ok(Some(on)) => on,
+        Ok(None) => call
+            .state()
+            .settings_snapshot()
+            .get(keys::ACQUISITION_FAST_START_PREWARM_LISTS)
+            .unwrap_or(false),
+        Err(error) => {
+            tracing::warn!(
+                user = %user,
+                %error,
+                "could not read a user's list prewarming; treating it as off"
+            );
+            false
         }
     }
 }

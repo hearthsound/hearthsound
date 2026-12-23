@@ -194,8 +194,8 @@ async fn candidates_below_the_profile_fail_as_no_acceptable_quality() {
     assert_eq!(
         row.error_detail.as_deref(),
         Some(
-            "Searched Acquisition fixture: found 1, but the best match, \"Hello Song\", was \
-             ruled out by the quality profile or an earlier failed copy."
+            "Searched Acquisition fixture: found 1; 1 matching the song is below the quality \
+             profile's minimum, lossy-mid (\"Hello Song\" is mp3 at 64 kbps, lossy-low)."
         )
     );
     assert_eq!(
@@ -334,6 +334,33 @@ async fn the_hourly_budget_throttles_bulk_searches_but_not_interactive_ones() {
         Some(FailureReason::NoCandidates)
     );
     assert_eq!(env.searches_started(INSTANCE).await, 2);
+}
+
+#[tokio::test]
+async fn a_search_ends_when_its_time_limit_passes() {
+    // Six hundred polls 50 ms apart keep the backend's search running for half
+    // a minute; the one-second limit ends it long before.
+    let env = Env::new(
+        config(one_candidate(), "normal", 600, "downloads", ".flac"),
+        InstanceLimits::default(),
+        &[
+            ("HEARTHSOUND__ACQUISITION__SEARCH_TIMEOUT_SECS", "1"),
+            ("HEARTHSOUND__ACQUISITION__SEARCH_POLL_INTERVAL_MS", "50"),
+        ],
+    )
+    .await;
+    let track = env.remote_track("Hello Song", "Hello Artist").await;
+    let id = request(&env, track, Priority::Queue).await;
+    let started = Instant::now();
+    env.start();
+
+    let row = env.wait_for_terminal(id).await;
+    assert_eq!(row.failure_reason, Some(FailureReason::NoCandidates));
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "the search ran for {:?}",
+        started.elapsed()
+    );
 }
 
 #[tokio::test]

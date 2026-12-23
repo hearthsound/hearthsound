@@ -948,6 +948,78 @@ async fn reconnecting_with_the_last_event_id_replays_the_missed_frames() {
     fixture.stop().await;
 }
 
+/// Prewarming a whole list is the listener's choice: a `list` request queues
+/// nothing until the listener turns `acquisition.fast_start.prewarm_lists` on
+/// for themselves, while pointing at a song prewarms it without any setting.
+#[tokio::test]
+async fn list_prewarming_waits_for_the_listener_to_turn_it_on() {
+    let fixture = Fixture::new().await;
+    let services = Arc::clone(&fixture.services);
+    let downloads = downloads_dir(&fixture);
+    install_acquisition(&services, &downloads, "normal", 1).await;
+    services.registry().rebuild().await.unwrap();
+    patch_settings(
+        &fixture,
+        json!({
+            "acquisition.fast_start.enabled": true,
+            "acquisition.fast_start.instance": "acq",
+        }),
+    )
+    .await;
+    let library = LibraryRepository::new(services.database());
+    let listed = insert_remote_track(&library).await;
+    let pointed = library
+        .insert_track(
+            &TrackInput::new("Pointed Song", Availability::Remote),
+            &[],
+            &[],
+        )
+        .await
+        .unwrap();
+    let queued = |body: String| subsonic(&body)["prewarm"]["queued"].clone();
+
+    let body = rest(
+        &fixture,
+        "hsPrewarm",
+        &format!("hearthsound=1&f=json&scope=list&id={listed}"),
+    )
+    .await;
+    assert_eq!(queued(body), 0, "lists are not prewarmed by default");
+
+    let body = rest(
+        &fixture,
+        "hsPrewarm",
+        &format!("hearthsound=1&f=json&id={pointed}"),
+    )
+    .await;
+    assert_eq!(queued(body), 1, "a song pointed at is prewarmed");
+
+    let patched = bearer(
+        &fixture,
+        Method::PATCH,
+        "/api/v1/me/settings",
+        Some(json!({ "settings": { "acquisition.fast_start.prewarm_lists": true } })),
+    )
+    .await;
+    assert_eq!(patched.status(), StatusCode::OK);
+    let body = rest(
+        &fixture,
+        "hsPrewarm",
+        &format!("hearthsound=1&f=json&scope=list&id={listed}"),
+    )
+    .await;
+    assert_eq!(queued(body), 1, "the listener turned list prewarming on");
+
+    let body = rest(
+        &fixture,
+        "hsPrewarm",
+        &format!("hearthsound=1&f=json&scope=everything&id={listed}"),
+    )
+    .await;
+    assert_error(&body, 0);
+    fixture.stop().await;
+}
+
 /// A temporary playlist pins none of its tracks, and converting it to permanent
 /// pins them again.
 #[tokio::test]

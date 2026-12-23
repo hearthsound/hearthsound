@@ -17,6 +17,7 @@ Each setting is read by env > file > database > default.
 | `acquisition.poll_interval_ms.interactive` | 2000 | Milliseconds between two polls of an interactive download | 10..=600000 |
 | `acquisition.poll_interval_ms.background` | 10000 | Milliseconds between two polls of a background download | 10..=600000 |
 | `acquisition.search_poll_interval_ms` | 1000 | Milliseconds between two polls of a running search | 10..=600000 |
+| `acquisition.search_timeout_secs` | 60 | Longest one source's search may run, in seconds, before the results found so far are used | 1..=600 |
 | `acquisition.completion_check_interval_ms` | 1000 | Milliseconds between two size checks of a downloaded file | 10..=600000 |
 | `acquisition.max_candidates` | 5 | Candidates tried before moving to the next instance | 1..=100 |
 | `acquisition.max_concurrent` | 4 | Global acquisition slots | 1..=256 |
@@ -27,7 +28,8 @@ Each setting is read by env > file > database > default.
 | `acquisition.fast_start.instance` | `app.hearthsound.ytdlp` | Slug or plugin id of the progressive acquisition instance a fast start downloads through |
 | `acquisition.fast_start.when` | `if_eta_exceeds` | When a fast start runs: always, or only when the lossless download is not expected within the threshold | always, if_eta_exceeds |
 | `acquisition.fast_start.eta_threshold_secs` | 20 | Expected lossless wait in seconds above which a fast start runs under `if_eta_exceeds` | 0..=3600 |
-| `acquisition.fast_start.prewarm` | true | Whether the fast-start video of tracks shown to a listener is resolved before they press play, so playback starts in under a second; applies only while fast start is enabled |
+| `acquisition.fast_start.prewarm` | true | Whether the fast-start video of the song a listener points at is resolved before they press play, so playback starts in under a second; applies only while fast start is enabled |
+| `acquisition.fast_start.prewarm_lists` | false | Whether every song shown in a list is prewarmed, not only the one the listener points at; each prewarm spends one of the source's hourly searches | yes |
 
 ## artwork
 
