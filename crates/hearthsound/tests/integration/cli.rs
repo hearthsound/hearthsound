@@ -683,17 +683,18 @@ async fn add_folder_queues_a_first_scan() {
     drop(queue);
     drop(database);
 
-    // A server claims it, and the file appears in search without any other
-    // command.
+    // A server claims it, and the file appears in the owner's album list
+    // without any other command. The album list reads the library alone, so a
+    // catalog plugin embedded in the build never sends this poll to the network.
     let (server, port) = serve_in_process(&sandbox).await;
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let response = http_get(
             port,
-            &format!("/rest/search3?query=Queued&apiKey={key}&f=json"),
+            &format!("/rest/getAlbumList2?type=alphabeticalByName&apiKey={key}&f=json"),
         )
         .unwrap_or_default();
-        if response.contains("Queued Song") {
+        if response.contains("Queued Album") {
             break;
         }
         assert!(
