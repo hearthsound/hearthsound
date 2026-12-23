@@ -27,7 +27,8 @@ use hearthsound_core::providers::{
     MB_RELEASE, MB_RELEASE_GROUP, SearchState, UPC, WantedTrack,
 };
 use hearthsound_core::{
-    AcquisitionState, EntityKind, FailureReason, Granularity, Layer, ProviderError, QualityTier,
+    AcquisitionState, EntityId, EntityKind, FailureReason, Granularity, Layer, Priority,
+    ProviderError, QualityTier,
 };
 use hearthsound_library::Track;
 use hearthsound_plugin_host::RegistryInstance;
@@ -39,7 +40,7 @@ use crate::error::AcquireError;
 use crate::orchestrator::AcquisitionOrchestrator;
 use crate::profile::QualityProfile;
 use crate::repo::{self, AcquisitionRow};
-use crate::score::{MatchTarget, candidate_name};
+use crate::score::{MatchOutcome, MatchTarget, candidate_name, score_candidate};
 use crate::select::{
     AlbumAttemptPlan, AlbumSelectionRequest, AttemptPlan, CandidateSlot, RequestClass,
     ScoredCandidate, SelectionRequest, select_album_candidates, select_candidates,
@@ -72,11 +73,23 @@ pub(crate) enum SearchOutcome {
     /// Nothing could be tried and the acquisition was failed.
     Failed(FailureReason),
     /// Nothing could be tried, but a fast-start session can keep the file it
-    /// already downloaded.
-    Hopeless(FailureReason),
+    /// already downloaded. The text says what the search found, in plain
+    /// words, for the failure detail if the fast-start file does not arrive.
+    Hopeless(FailureReason, String),
     /// The acquisition was cancelled while the search ran, so the backend
     /// searches were abandoned and the ledger row already says `cancelled`.
     Cancelled,
+}
+
+/// What a fast-start search found.
+pub(crate) struct FastSearch {
+    /// The candidates to try, best first; empty when none passed selection.
+    pub(crate) candidates: Vec<ScoredCandidate>,
+    /// What the search found, in plain words, for a failure detail.
+    pub(crate) summary: String,
+    /// Whether the instance could not be searched at all, as opposed to
+    /// answering without a usable candidate.
+    pub(crate) backend_failed: bool,
 }
 
 impl AcquisitionOrchestrator {
@@ -154,7 +167,9 @@ impl AcquisitionOrchestrator {
         let snapshot = self.settings().current();
         let profile = QualityProfile::builtin(&snapshot.get(keys::ACQUISITION_QUALITY_PROFILE)?)
             .unwrap_or_default();
-        let (selection, query, poll_interval) = self.track_search_inputs(row, profile).await?;
+        let (selection, query, poll_interval) = self
+            .track_search_inputs(track_id, row.priority, profile)
+            .await?;
 
         // With no instance there is nothing to ask, and failing would cool the
         // track down over a configuration that is about to change.
@@ -175,6 +190,8 @@ impl AcquisitionOrchestrator {
             poll_interval,
             instances: Vec::new(),
             slots: Vec::new(),
+            reported: HashSet::new(),
+            excluded: HashSet::new(),
             backend_failed: false,
             cancelled: false,
             stop: self.stop_signal(row.id),
@@ -212,20 +229,18 @@ impl AcquisitionOrchestrator {
             } else {
                 plan.failure().unwrap_or(FailureReason::NoCandidates)
             };
+            let summary = run.summary();
             if fail_when_empty && self.fast_start_can_take_over(row.id) {
-                return Ok(SearchOutcome::Hopeless(reason));
+                return Ok(SearchOutcome::Hopeless(reason, summary));
             }
             if fail_when_empty {
-                self.fail_acquisition(
-                    row.id,
-                    reason,
-                    Some("no candidate came out of the acquisition layer"),
-                )
-                .await?;
+                self.fail_acquisition(row.id, reason, Some(&summary))
+                    .await?;
             } else {
                 tracing::info!(
                     acquisition = %row.id,
                     reason = reason.as_str(),
+                    summary = summary.as_str(),
                     "a search found no candidate"
                 );
             }
@@ -253,7 +268,9 @@ impl AcquisitionOrchestrator {
     ///
     /// # Parameters
     ///
-    /// - `row`: the acquisition's ledger row.
+    /// - `track_id`: the track being acquired.
+    /// - `priority`: the acquisition's priority, which decides the selection
+    ///   rules.
     /// - `profile`: the quality profile candidates are judged by.
     ///
     /// # Returns
@@ -266,12 +283,10 @@ impl AcquisitionOrchestrator {
     /// read.
     async fn track_search_inputs(
         &self,
-        row: &AcquisitionRow,
+        track_id: EntityId,
+        priority: Priority,
         profile: QualityProfile,
     ) -> Result<(Selection, AcquisitionQuery, Duration), AcquireError> {
-        let track_id = row
-            .track_id
-            .ok_or(AcquireError::UnknownAcquisition(row.id))?;
         let track = self
             .library()
             .get_track(track_id)
@@ -314,7 +329,7 @@ impl AcquisitionOrchestrator {
 
         let snapshot = self.settings().current();
         let selection = Selection::Track(SelectionRequest {
-            class: RequestClass::from_priority(row.priority),
+            class: RequestClass::from_priority(priority),
             target: MatchTarget::from_track(
                 &wanted,
                 album.as_ref().map(|album| album.title.as_str()),
@@ -327,6 +342,7 @@ impl AcquisitionOrchestrator {
                     .max(0) as u64,
             ),
             max_candidates: snapshot.get(keys::ACQUISITION_MAX_CANDIDATES)?.max(0) as usize,
+            accept_exact_names: false,
         });
         let poll_interval = Duration::from_millis(
             snapshot
@@ -351,17 +367,23 @@ impl AcquisitionOrchestrator {
     ///
     /// This uses the fast-start profile, so a lossy candidate that can be
     /// played quickly wins over a lossless one, and it does not log a search
-    /// result to the acquisition's row.
+    /// result to an acquisition's row. The search is polled every
+    /// [`FAST_START_POLL`](crate::fast_start::FAST_START_POLL), because a
+    /// listener is waiting for its first candidate.
     ///
     /// # Parameters
     ///
-    /// - `row`: the acquisition's ledger row.
+    /// - `track_id`: the track to search for.
     /// - `instance`: the fast-start instance to ask.
     /// - `context`: the fast-start job's context.
+    /// - `excluded`: source keys and file names of candidates the session
+    ///   already tried, which the search drops like quarantined files.
+    /// - `stop`: the signal that cancels the search.
     ///
     /// # Returns
     ///
-    /// The best candidate, or `None` when the search found nothing.
+    /// The candidates in the order to try them, best first; empty when the
+    /// search found nothing or was cancelled.
     ///
     /// # Errors
     ///
@@ -369,17 +391,23 @@ impl AcquisitionOrchestrator {
     /// search.
     pub(crate) async fn search_fast_start(
         &self,
-        row: &AcquisitionRow,
+        track_id: EntityId,
         instance: &Arc<RegistryInstance>,
         context: &AcquisitionContext,
-    ) -> Result<Option<ScoredCandidate>, AcquireError> {
+        excluded: &HashSet<BlockedFile>,
+        stop: Arc<Notify>,
+    ) -> Result<FastSearch, AcquireError> {
         let profile = QualityProfile::fast_start();
-        let (selection, query, poll_interval) =
-            self.track_search_inputs(row, profile.clone()).await?;
+        let (selection, query, _) = self
+            .track_search_inputs(track_id, Priority::Play, profile.clone())
+            .await?;
         let mut selection = selection;
         if let Selection::Track(request) = &mut selection {
             request.class = RequestClass::Interactive;
             request.profile = profile;
+            // The fast-start file only stands in until the lossless one
+            // arrives, so another edit of the same song is accepted.
+            request.accept_exact_names = true;
         }
         let mut run = LayerSearch {
             orchestrator: self,
@@ -388,21 +416,37 @@ impl AcquisitionOrchestrator {
             granularity: Granularity::Track,
             selection,
             album_tracks: Vec::new(),
-            poll_interval,
+            poll_interval: crate::fast_start::FAST_START_POLL,
             instances: Vec::new(),
             slots: Vec::new(),
+            reported: HashSet::new(),
+            excluded: excluded.clone(),
             backend_failed: false,
             cancelled: false,
-            stop: self.stop_signal(row.id),
+            stop,
         };
         run.run_instance(instance).await;
         if run.cancelled {
-            return Ok(None);
+            return Ok(FastSearch {
+                candidates: Vec::new(),
+                summary: String::new(),
+                backend_failed: false,
+            });
         }
-        let SearchPlan::Track(plan) = run.plan() else {
-            return Ok(None);
+        let candidates = match run.plan() {
+            SearchPlan::Track(plan) => plan.attempts,
+            SearchPlan::Album(_) => Vec::new(),
         };
-        Ok(plan.attempts.into_iter().next())
+        let summary = if candidates.is_empty() {
+            run.summary()
+        } else {
+            String::new()
+        };
+        Ok(FastSearch {
+            candidates,
+            summary,
+            backend_failed: run.backend_failed,
+        })
     }
 
     /// Runs the search stage of an album-granular acquisition.
@@ -522,6 +566,8 @@ impl AcquisitionOrchestrator {
             poll_interval,
             instances: Vec::new(),
             slots: Vec::new(),
+            reported: HashSet::new(),
+            excluded: HashSet::new(),
             backend_failed: false,
             cancelled: false,
             stop: self.stop_signal(row.id),
@@ -639,6 +685,12 @@ struct LayerSearch<'a> {
     instances: Vec<Arc<RegistryInstance>>,
     /// The candidates accumulated so far.
     slots: Vec<CandidateSlot>,
+    /// The instance index and token of every candidate an instance has
+    /// reported, so a poll that repeats earlier candidates adds nothing.
+    reported: HashSet<(usize, String)>,
+    /// Source keys and file names this run drops on top of the quarantined
+    /// ones: the candidates a fast-start session already tried.
+    excluded: HashSet<BlockedFile>,
     /// Whether an instance could not be searched at all.
     backend_failed: bool,
     /// Whether the acquisition was cancelled, which ends the run.
@@ -704,6 +756,75 @@ impl LayerSearch<'_> {
         }
     }
 
+    /// Describes, in plain words, what each searched instance offered.
+    ///
+    /// A search that ends without a candidate to try records this as the
+    /// failure detail, so the listener learns where the server looked and how
+    /// close the nearest result came. An instance with results whose best
+    /// match was good enough was held back by the quality profile or by an
+    /// earlier failed copy, and says so.
+    ///
+    /// # Returns
+    ///
+    /// One sentence, such as
+    /// `Searched yt-dlp: found 5, none close enough (closest: "A - B", 72% alike).`
+    fn summary(&self) -> String {
+        if self.instances.is_empty() {
+            return "No source could be searched.".to_owned();
+        }
+        let request = match &self.selection {
+            Selection::Track(request) => Some(request),
+            Selection::Album(_) => None,
+        };
+        let parts: Vec<String> = self
+            .instances
+            .iter()
+            .enumerate()
+            .map(|(index, instance)| {
+                let name = instance.manifest().name.as_str();
+                let offered: Vec<&Candidate> = self
+                    .slots
+                    .iter()
+                    .filter(|slot| slot.instance_index == index)
+                    .map(|slot| &slot.candidate)
+                    .collect();
+                let count = offered.len();
+                if count == 0 {
+                    return format!("{name}: found nothing");
+                }
+                let Some(request) = request else {
+                    return format!("{name}: found {count}, none usable");
+                };
+                let closest = offered
+                    .iter()
+                    .filter_map(
+                        |candidate| match score_candidate(&request.target, candidate) {
+                            MatchOutcome::Matched(score) => Some((score.total, *candidate)),
+                            MatchOutcome::DurationMismatch => None,
+                        },
+                    )
+                    .max_by(|left, right| left.0.total_cmp(&right.0));
+                match closest {
+                    None => format!("{name}: found {count}, none of the right length"),
+                    Some((total, candidate)) if total >= request.min_match_score => format!(
+                        "{name}: found {count}, but the best match, \"{}\", was ruled out by \
+                         the quality profile or an earlier failed copy",
+                        shown_name(candidate)
+                    ),
+                    Some((total, candidate)) => format!(
+                        "{name}: found {count}, none close enough (closest: \"{}\", {:.0}% \
+                         alike)",
+                        shown_name(candidate),
+                        // Rounded down, so a near miss never reads as the
+                        // threshold it missed.
+                        (total * 100.0).floor()
+                    ),
+                }
+            })
+            .collect();
+        format!("Searched {}.", parts.join("; "))
+    }
+
     /// Returns whether the run serves an interactive request.
     fn interactive(&self) -> bool {
         match &self.selection {
@@ -713,8 +834,18 @@ impl LayerSearch<'_> {
     }
 
     /// Returns whether a usable candidate has been found.
+    ///
+    /// This runs after every poll, so the selection here stays quiet; the
+    /// final [`LayerSearch::plan`] logs what it dropped.
     fn has_usable_candidate(&self) -> bool {
-        !self.plan().is_empty()
+        match &self.selection {
+            Selection::Track(request) => {
+                !crate::select::select_candidates_quietly(request, self.slots.clone())
+                    .attempts
+                    .is_empty()
+            }
+            Selection::Album(_) => !self.plan().is_empty(),
+        }
     }
 
     /// Searches one instance of the layer, if it can search the granularity.
@@ -768,7 +899,8 @@ impl LayerSearch<'_> {
         };
 
         let index = self.instances.len();
-        let blocked = self.orchestrator.blocked_files(instance.id()).await;
+        let mut blocked = self.orchestrator.blocked_files(instance.id()).await;
+        blocked.extend(self.excluded.iter().cloned());
         self.instances.push(Arc::clone(instance));
         match self
             .poll(provider.as_ref(), instance, index, &blocked)
@@ -877,12 +1009,15 @@ impl LayerSearch<'_> {
         }
     }
 
-    /// Appends one poll's candidates to the accumulator.
+    /// Appends one poll's new candidates to the accumulator.
     ///
-    /// A candidate file whose source and file name are quarantined is dropped
-    /// before the candidate is scored, and a candidate whose files are all
-    /// dropped is not accumulated at all: the backend offered nothing this
-    /// server may download.
+    /// A poll may report the candidates an earlier poll already returned - a
+    /// backend that answers with everything found so far does - so a candidate
+    /// whose token the instance has reported before is skipped. A candidate
+    /// file whose source and file name are quarantined is dropped before the
+    /// candidate is scored, and a candidate whose files are all dropped is not
+    /// accumulated at all: the backend offered nothing this server may
+    /// download.
     ///
     /// # Parameters
     ///
@@ -896,6 +1031,9 @@ impl LayerSearch<'_> {
         blocked: &HashSet<BlockedFile>,
     ) {
         for mut candidate in candidates {
+            if !self.reported.insert((index, candidate.token.clone())) {
+                continue;
+            }
             if !blocked.is_empty() {
                 let source_key = candidate.source.key.clone();
                 let offered = candidate.files.len();
@@ -1043,6 +1181,16 @@ fn formats_for(tier: QualityTier) -> &'static [&'static str] {
         QualityTier::LossyHigh | QualityTier::LossyMid | QualityTier::LossyLow => {
             &["mp3", "m4a", "opus", "ogg"]
         }
+    }
+}
+
+/// Returns the name a listener recognizes a candidate by: its title, or its
+/// path or file name when it has none.
+fn shown_name(candidate: &Candidate) -> &str {
+    if candidate.title.trim().is_empty() {
+        candidate_name(candidate)
+    } else {
+        candidate.title.as_str()
     }
 }
 

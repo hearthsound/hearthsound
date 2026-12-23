@@ -264,6 +264,68 @@ async fn a_play_request_serves_the_fast_start_file_then_hands_off() {
 }
 
 #[tokio::test]
+async fn a_failed_fast_start_candidate_falls_through_to_the_next_one() {
+    let env = Env::new(
+        quality_config(40_000, "quality.done"),
+        InstanceLimits::default(),
+        &FAST_START_ENV,
+    )
+    .await;
+    // The progressive backend refuses the first candidate, as a site refuses a
+    // blocked video, and serves the second.
+    env.add_instance(
+        "fast",
+        json!({
+            "candidates": [candidate_of("cand-1", 40_000), candidate_of("cand-2", 40_000)],
+            "failTokens": ["cand-1"],
+            "scenario": "normal",
+            "searchPolls": 0,
+            "downloadQueuedPolls": 0,
+            "downloadRunningPolls": 1,
+            "downloadBytesPerPoll": 5000,
+            "outputRoot": "staging",
+            "matchSuffix": ".flac",
+            "progressive": true,
+        }),
+    )
+    .await;
+    let track = env.remote_track("Hello Song", "Hello Artist").await;
+    set_duration(&env, track, 40_000).await;
+    env.start();
+
+    let started = env
+        .orchestrator
+        .request(AcquireRequest::new(track, Priority::Play, "play"))
+        .await
+        .unwrap();
+    let AcquireOutcome::Started(handle) = started else {
+        panic!("the request must start, got {started:?}");
+    };
+    let id = handle.id;
+    let fast_dir = env.orchestrator.fast_start_staging_dir(id);
+    tokio::fs::create_dir_all(&fast_dir).await.unwrap();
+    AudioFixture::new(AudioFormat::Flac)
+        .seconds(1.0)
+        .file_name("fast.flac".to_owned())
+        .write_into(&fast_dir)
+        .await
+        .unwrap();
+
+    let snap_handle = handle.clone();
+    wait_for("the second fast-start candidate became playable", || {
+        let handle = snap_handle.clone();
+        async move { handle.snapshot().fast_start }
+    })
+    .await;
+    assert_eq!(env.downloads_started("fast").await, 2);
+    let lease = env.orchestrator.fast_start(id).expect("a fast-start lease");
+    assert_eq!(
+        lease.path.file_name().and_then(|name| name.to_str()),
+        Some("fast.flac")
+    );
+}
+
+#[tokio::test]
 async fn the_hopeless_rule_hands_the_slot_to_the_next_queue_item() {
     let env = Env::new(
         json!({
@@ -413,4 +475,67 @@ async fn fast_start_stays_off_by_default() {
     assert!(!handle.snapshot().fast_start);
     assert!(env.orchestrator.fast_start(id).is_none());
     assert!(env.orchestrator.playable_fast_starts().is_empty());
+}
+
+#[tokio::test]
+async fn a_prewarmed_track_starts_its_fast_start_without_searching_again() {
+    let env = Env::new(
+        quality_config(40_000, "quality.done"),
+        InstanceLimits::default(),
+        &FAST_START_ENV,
+    )
+    .await;
+    env.add_instance("fast", fast_config(40_000, "fast.flac", "fast.done"))
+        .await;
+    let track = env.remote_track("Hello Song", "Hello Artist").await;
+    set_duration(&env, track, 40_000).await;
+    env.start();
+
+    // The track is shown to a listener before anyone presses play.
+    assert_eq!(env.orchestrator.prewarm(&[track]).await.unwrap(), 1);
+    wait_for("the prewarm searched the fast-start instance", || async {
+        env.searches_started("fast").await == 1
+    })
+    .await;
+    assert_eq!(
+        env.orchestrator.prewarm(&[track]).await.unwrap(),
+        0,
+        "a track already being resolved is not searched twice"
+    );
+
+    let started = env
+        .orchestrator
+        .request(AcquireRequest::new(track, Priority::Play, "play"))
+        .await
+        .unwrap();
+    let AcquireOutcome::Started(handle) = started else {
+        panic!("the request must start, got {started:?}");
+    };
+    let fast_dir = env.orchestrator.fast_start_staging_dir(handle.id);
+    wait_for("the session took over the prewarm's staging folder", || {
+        let fast_dir = fast_dir.clone();
+        async move { tokio::fs::metadata(&fast_dir).await.is_ok() }
+    })
+    .await;
+    AudioFixture::new(AudioFormat::Flac)
+        .seconds(1.0)
+        .file_name("fast.flac".to_owned())
+        .write_into(&fast_dir)
+        .await
+        .unwrap();
+    // The download completes once its file is there.
+    tokio::fs::write(fast_dir.join("fast.done"), b"")
+        .await
+        .unwrap();
+    wait_for("the fast-start file became playable", || {
+        let handle = handle.clone();
+        async move { handle.snapshot().fast_start }
+    })
+    .await;
+    assert_eq!(
+        env.searches_started("fast").await,
+        1,
+        "the fast start used the prewarm's search instead of its own"
+    );
+    assert_eq!(env.downloads_started("fast").await, 1);
 }

@@ -215,6 +215,13 @@ pub struct SelectionRequest {
     /// How many candidates one acquisition attempts
     /// (`acquisition.max_candidates`).
     pub max_candidates: usize,
+    /// Whether a candidate whose title and artist both match exactly, and
+    /// that carries no alternate-version qualifier, is accepted below
+    /// [`SelectionRequest::min_match_score`]. Its duration still has to fall
+    /// inside the reject window. A fast start sets it: its file only stands in
+    /// until the lossless one arrives, so another edit of the same song is
+    /// better than nothing to play.
+    pub accept_exact_names: bool,
 }
 
 impl SelectionRequest {
@@ -230,7 +237,8 @@ impl SelectionRequest {
     ///
     /// A request with [`DEFAULT_MIN_MATCH_SCORE`] as its threshold,
     /// [`DEFAULT_INTERACTIVE_ETA_TARGET`] as its ETA target and
-    /// [`DEFAULT_MAX_CANDIDATES`] as its cap. Assign the fields directly to use
+    /// [`DEFAULT_MAX_CANDIDATES`] as its cap, and exact names held to the
+    /// threshold like every other candidate. Assign the fields directly to use
     /// the settings registry values instead.
     pub fn new(
         class: RequestClass,
@@ -244,6 +252,7 @@ impl SelectionRequest {
             min_match_score: DEFAULT_MIN_MATCH_SCORE,
             interactive_eta_target: DEFAULT_INTERACTIVE_ETA_TARGET,
             max_candidates: DEFAULT_MAX_CANDIDATES,
+            accept_exact_names: false,
         }
     }
 }
@@ -711,7 +720,8 @@ fn track_number_agreement(file_index: Option<u32>, track_index: usize) -> f64 {
 /// [`SelectionRequest::min_match_score`] are dropped, as are candidates whose
 /// tier is unknown or below [`QualityProfile::minimum`]. The survivors are
 /// ordered by the rule of [`SelectionRequest::class`] and truncated to
-/// [`SelectionRequest::max_candidates`].
+/// [`SelectionRequest::max_candidates`]. Every dropped candidate is logged at
+/// `debug` with the reason it was dropped.
 ///
 /// # Parameters
 ///
@@ -746,21 +756,80 @@ pub fn select_candidates(
     request: &SelectionRequest,
     candidates: Vec<CandidateSlot>,
 ) -> AttemptPlan {
+    select(request, candidates, true)
+}
+
+/// Selects like [`select_candidates`] without logging the dropped candidates.
+///
+/// A search that asks after every poll whether it already holds a usable
+/// candidate uses this, so each dropped candidate is logged once, by the final
+/// selection, rather than once per poll.
+pub(crate) fn select_candidates_quietly(
+    request: &SelectionRequest,
+    candidates: Vec<CandidateSlot>,
+) -> AttemptPlan {
+    select(request, candidates, false)
+}
+
+/// Scores, filters and orders candidates; the body of [`select_candidates`].
+///
+/// # Parameters
+///
+/// - `request`: the thresholds, the profile and the wanted track.
+/// - `candidates`: the accumulated candidates, in arrival order.
+/// - `explain`: whether each dropped candidate is logged at `debug`.
+fn select(
+    request: &SelectionRequest,
+    candidates: Vec<CandidateSlot>,
+    explain: bool,
+) -> AttemptPlan {
     let mut scored = Vec::new();
     let mut scored_count = 0_usize;
     let mut acceptable_count = 0_usize;
     for slot in candidates {
         let MatchOutcome::Matched(score) = score_candidate(&request.target, &slot.candidate) else {
+            if explain {
+                tracing::debug!(
+                    candidate = crate::score::candidate_name(&slot.candidate),
+                    "dropped a candidate whose duration is outside the reject window"
+                );
+            }
             continue;
         };
-        if !score.is_accepted(request.min_match_score) {
+        if !score.is_accepted(request.min_match_score)
+            && !(request.accept_exact_names && score.names_match_exactly())
+        {
+            if explain {
+                tracing::debug!(
+                    candidate = crate::score::candidate_name(&slot.candidate),
+                    total = score.total,
+                    title = ?score.title,
+                    artist = ?score.artist,
+                    duration = ?score.duration,
+                    penalized = score.penalized,
+                    "dropped a candidate below the match threshold"
+                );
+            }
             continue;
         }
         scored_count += 1;
         let Some(tier) = slot.candidate.files.first().and_then(quality_tier) else {
+            if explain {
+                tracing::debug!(
+                    candidate = crate::score::candidate_name(&slot.candidate),
+                    "dropped a candidate of unknown quality"
+                );
+            }
             continue;
         };
         if !request.profile.meets_minimum(tier) {
+            if explain {
+                tracing::debug!(
+                    candidate = crate::score::candidate_name(&slot.candidate),
+                    tier = ?tier,
+                    "dropped a candidate below the profile minimum"
+                );
+            }
             continue;
         }
         acceptable_count += 1;
@@ -1299,6 +1368,48 @@ mod tests {
         );
         assert_eq!(plan.attempts.len(), 1);
         assert_eq!(plan.failure, None);
+    }
+
+    #[test]
+    fn an_exact_name_passes_below_the_threshold_only_when_the_request_allows_it() {
+        // A different edit of the song: 12 s longer, so its duration scores
+        // nothing and the total stays below the threshold.
+        let mut request = SelectionRequest::new(
+            RequestClass::Interactive,
+            MatchTarget::new(
+                "Mojo Pin",
+                vec!["Jeff Buckley".to_owned()],
+                None,
+                Some(320_000),
+                None,
+            ),
+            QualityProfile::lossless_preferred(),
+        );
+        let edit = |name: &str| {
+            CandidateSlot::new(
+                0,
+                0,
+                candidate(
+                    name,
+                    file(name, Some("flac"), None, Some(1_000_000), Some(332_000)),
+                    Some(100_000),
+                    None,
+                    Some(true),
+                ),
+            )
+        };
+        let strict = select_candidates(&request, vec![edit("Jeff Buckley - Mojo Pin.flac")]);
+        assert_eq!(strict.failure, Some(FailureReason::NoCandidates));
+
+        request.accept_exact_names = true;
+        let relaxed = select_candidates(&request, vec![edit("Jeff Buckley - Mojo Pin.flac")]);
+        assert_eq!(relaxed.attempts.len(), 1);
+
+        // A live take or another artist is not the song, however close.
+        let live = select_candidates(&request, vec![edit("Jeff Buckley - Mojo Pin (Live).flac")]);
+        assert!(live.attempts.is_empty());
+        let cover = select_candidates(&request, vec![edit("Someone Else - Mojo Pin.flac")]);
+        assert!(cover.attempts.is_empty());
     }
 
     #[test]

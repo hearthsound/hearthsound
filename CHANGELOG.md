@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- With fast start on, the server finds the quick-start source of the songs on screen before they are played, so pressing play starts in about a second. Turn it off with `acquisition.fast_start.prewarm`. These searches run on all but one of the yt-dlp instance's concurrent searches, so raise that limit to prepare more songs at once.
+- When a song cannot be fetched, the message says where the server searched and how close the nearest result came.
+- Search says when a music source did not answer in time, instead of showing an empty or partial result as final.
+
+### Changed
+
+- Fast start accepts another edit of the exact song (same title and artist) when no upload has the requested length; the lossless download still has to match exactly.
+- The Docker image ships yt-dlp 2026.12.12.
+
+### Fixed
+
+- Fast start tries the next video when one cannot be downloaded, and finds the song in uploads named "Title - Artist" or "Artist | 07 Title", posted by fan channels, or crediting the artist as a featured guest.
+- Search results show each song's artist, album and cover again.
+- A file rejected by fingerprint verification is not downloaded again from the same video on the next attempt.
+- Release binaries resolve short container host names, such as `gluetun`, through the resolver's search domains.
+- `log.level = "debug"` and `"trace"` take effect.
+- The server no longer stalls every half hour while it refreshes the library's artist and album information.
+- A song pressed while background downloads fill every slot gets the slot it freed, instead of waiting behind another background download.
+- Raising a plugin instance's concurrent downloads or searches above two no longer makes its tool runs fail with "too many processes".
+
 ## [0.3.0] - 2026-12-22
 
 Fast-start playback: songs that are still downloading start playing straight away, then switch seamlessly to the lossless file when it is ready.

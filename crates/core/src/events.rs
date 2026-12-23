@@ -156,6 +156,10 @@ pub struct AcquisitionUpdated {
     /// Why the acquisition failed, when it has failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failure_reason: Option<FailureReason>,
+    /// What the server tried before the acquisition failed, in plain words,
+    /// when it has failed and recorded it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_detail: Option<String>,
     /// Whether the acquisition is waiting for an acquisition source.
     ///
     /// A parked acquisition is `queued` and looks idle; this flag is what makes
@@ -774,6 +778,7 @@ mod tests {
                 eta_secs: Some(31),
                 instance: Some("slskd".to_owned()),
                 failure_reason: None,
+                failure_detail: None,
                 awaiting_source: false,
                 fast_start: false,
                 park_reason: None,
@@ -880,6 +885,7 @@ mod tests {
             eta_secs: Some(31),
             instance: Some("slskd".to_owned()),
             failure_reason: None,
+            failure_detail: None,
             awaiting_source: false,
             fast_start: false,
             park_reason: None,
@@ -912,12 +918,17 @@ mod tests {
             eta_secs: None,
             instance: None,
             failure_reason: Some(FailureReason::NoCandidates),
+            failure_detail: Some("Searched yt-dlp: found nothing.".to_owned()),
             awaiting_source: false,
             fast_start: false,
             park_reason: None,
         });
         let value = serde_json::to_value(&event).unwrap();
         assert_eq!(value["data"]["failureReason"], "no-candidates");
+        assert_eq!(
+            value["data"]["failureDetail"],
+            "Searched yt-dlp: found nothing."
+        );
         assert_eq!(value["data"]["state"], "failed");
         assert!(value["data"].get("percent").is_none());
         assert!(value["data"].get("awaitingSource").is_none());
@@ -935,6 +946,7 @@ mod tests {
             eta_secs: None,
             instance: None,
             failure_reason: None,
+            failure_detail: None,
             awaiting_source: true,
             fast_start: false,
             park_reason: Some(ParkReason::SourceUnavailable),

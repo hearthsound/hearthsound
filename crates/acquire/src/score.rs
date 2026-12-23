@@ -23,6 +23,10 @@
 //! name or path carries an alternate-version qualifier the target does not
 //! carry has its score halved (see [`candidate_qualifiers`]).
 //!
+//! A name read as `Artist - Title` is also read as `Title - Artist`, the order
+//! many uploads use, and the reading whose title and artist match the target
+//! better is the one scored.
+//!
 //! [`MatchScore::is_accepted`] applies the acceptance threshold, which the
 //! composition root reads from `acquisition.min_match_score` and hands in as a
 //! parameter ([`DEFAULT_MIN_MATCH_SCORE`] is its default).
@@ -306,6 +310,21 @@ impl MatchScore {
     pub fn is_accepted(&self, min_match_score: f64) -> bool {
         self.total >= min_match_score
     }
+
+    /// Returns whether the title and the artist both match exactly and no
+    /// alternate-version qualifier halved the score.
+    ///
+    /// Exact means the normalized texts are equal, so case, accents,
+    /// punctuation and bracketed groups the target does not carry make no
+    /// difference. A candidate that names no artist never matches exactly.
+    ///
+    /// # Returns
+    ///
+    /// `true` when [`MatchScore::title`] and [`MatchScore::artist`] are both
+    /// `Some(1.0)` and [`MatchScore::penalized`] is `false`.
+    pub fn names_match_exactly(&self) -> bool {
+        self.title == Some(1.0) && self.artist == Some(1.0) && !self.penalized
+    }
 }
 
 /// What scoring did with a candidate.
@@ -375,20 +394,7 @@ pub fn score_candidate(target: &MatchTarget, candidate: &Candidate) -> MatchOutc
         },
         _ => None,
     };
-    let title = match (target.title.trim(), fields.title.trim()) {
-        ("", _) | (_, "") => None,
-        (wanted, found) => Some(normalize::similarity(found, wanted)),
-    };
-    let artist = match fields.artist.as_deref().map(str::trim) {
-        Some(found) if !found.is_empty() && !target.artists.is_empty() => Some(
-            target
-                .artists
-                .iter()
-                .map(|wanted| normalize::similarity(found, wanted))
-                .fold(0.0_f64, f64::max),
-        ),
-        _ => None,
-    };
+    let (title, artist) = title_and_artist(target, &fields.title, fields.artist.as_deref());
     let album = match (
         fields.album.as_deref().map(str::trim),
         target.album.as_deref(),
@@ -436,6 +442,128 @@ pub fn score_candidate(target: &MatchTarget, candidate: &Candidate) -> MatchOutc
         total,
         penalized,
     })
+}
+
+/// Returns the title and artist similarities of a candidate's derived fields.
+///
+/// A name is read as `Artist - Title` first, but uploads are just as often
+/// named `Title - Artist`. When the swapped reading matches the target better
+/// on title and artist together, its similarities are the ones returned; a
+/// candidate by a different artist stays weak either way, because its artist
+/// matches neither the target's title nor its artists.
+///
+/// # Parameters
+///
+/// - `target`: the wanted track.
+/// - `title`: the candidate's derived title.
+/// - `artist`: the candidate's derived artist, when its name carries one.
+///
+/// # Returns
+///
+/// The title similarity and the best artist similarity; each is `None` when
+/// either side lacks the field.
+fn title_and_artist(
+    target: &MatchTarget,
+    title: &str,
+    artist: Option<&str>,
+) -> (Option<f64>, Option<f64>) {
+    let read = |title: &str, artist: Option<&str>| {
+        let title = match (target.title.trim(), title.trim()) {
+            ("", _) | (_, "") => None,
+            (wanted, found) => Some(normalize::similarity(found, wanted)),
+        };
+        let artist = match artist.map(str::trim) {
+            Some(found) if !found.is_empty() && !target.artists.is_empty() => {
+                let names = credited_names(found);
+                Some(
+                    names
+                        .iter()
+                        .flat_map(|name| {
+                            target
+                                .artists
+                                .iter()
+                                .map(move |wanted| normalize::similarity(name, wanted))
+                        })
+                        .fold(0.0_f64, f64::max),
+                )
+            }
+            _ => None,
+        };
+        (title, artist)
+    };
+    let direct = read(title, artist);
+    let Some(artist) = artist.filter(|artist| !artist.trim().is_empty()) else {
+        return direct;
+    };
+    let swapped = read(artist, Some(title));
+    let evidence = |(title, artist): (Option<f64>, Option<f64>)| {
+        WEIGHT_TITLE * title.unwrap_or(0.0) + WEIGHT_ARTIST * artist.unwrap_or(0.0)
+    };
+    if evidence(swapped) > evidence(direct) {
+        swapped
+    } else {
+        direct
+    }
+}
+
+/// The separators between the names one artist credit lists, lowercase.
+const CREDIT_SEPARATORS: [&str; 10] = [
+    " feat. ",
+    " feat ",
+    " ft. ",
+    " ft ",
+    " featuring ",
+    " & ",
+    ", ",
+    " x ",
+    " and ",
+    " with ",
+];
+
+/// Returns an artist credit together with each name it lists.
+///
+/// A credit such as `Nicky Jam feat. Will Smith & Era Istrefi` names three
+/// artists, and the wanted one may be any of them, so each name is compared
+/// on its own. The whole credit stays first, so a duo whose name holds a
+/// separator (`Simon & Garfunkel`) still matches as one name.
+///
+/// # Parameters
+///
+/// - `credit`: the artist text a candidate's name carries.
+///
+/// # Returns
+///
+/// The whole credit, then every non-empty name between its separators.
+fn credited_names(credit: &str) -> Vec<String> {
+    // ASCII lowercasing keeps every byte where it was, so an index into the
+    // lowercase text is an index into the credit.
+    let lower = credit.to_ascii_lowercase();
+    let mut cuts: Vec<(usize, usize)> = Vec::new();
+    for separator in CREDIT_SEPARATORS {
+        let mut from = 0;
+        while let Some(index) = lower[from..].find(separator) {
+            cuts.push((from + index, separator.len()));
+            from += index + separator.len();
+        }
+    }
+    cuts.sort_unstable();
+    let mut names = vec![credit.to_owned()];
+    let mut start = 0;
+    for (index, length) in cuts {
+        if index < start {
+            continue;
+        }
+        let name = credit[start..index].trim();
+        if !name.is_empty() {
+            names.push(name.to_owned());
+        }
+        start = index + length;
+    }
+    let last = credit[start..].trim();
+    if start > 0 && !last.is_empty() {
+        names.push(last.to_owned());
+    }
+    names
 }
 
 /// Returns the duration similarity of two known durations.
@@ -1049,5 +1177,85 @@ mod tests {
         let score = scored(&target, &candidate("Mojo Pin.flac", Some(320_000)));
         assert_eq!(score.title, None);
         assert_total(score.total, 1.0);
+    }
+
+    #[test]
+    fn a_title_artist_name_is_scored_in_its_better_order() {
+        let target = MatchTarget::new(
+            "My Silver Lining",
+            vec!["First Aid Kit".to_owned()],
+            None,
+            Some(215_000),
+            None,
+        );
+        let swapped = scored(
+            &target,
+            &candidate("My Silver lining - First Aid Kit.flac", Some(216_000)),
+        );
+        assert_eq!(swapped.artist, Some(1.0));
+        assert!(swapped.total > 0.95, "got {}", swapped.total);
+
+        // A name in the usual order keeps that reading.
+        let direct = scored(
+            &target,
+            &candidate("Someone Else - My Silver Lining.flac", Some(216_000)),
+        );
+        assert_eq!(direct.title, Some(1.0));
+        assert!(direct.artist.is_some_and(|artist| artist < 0.6));
+    }
+
+    #[test]
+    fn an_upload_named_with_a_bar_and_a_track_number_matches_its_song() {
+        let target = MatchTarget::new(
+            "Hollywood",
+            vec!["MARINA".to_owned()],
+            None,
+            Some(204_000),
+            None,
+        );
+        let upload = scored(
+            &target,
+            &candidate(
+                "Marina And The Diamonds | 07 Hollywood (Full Length Audio) [The Family Jewels]",
+                Some(205_000),
+            ),
+        );
+        assert_eq!(upload.title, Some(1.0));
+        assert!(
+            upload.total >= DEFAULT_MIN_MATCH_SCORE,
+            "got {}",
+            upload.total
+        );
+    }
+
+    #[test]
+    fn a_featured_artist_matches_among_the_credited_names() {
+        let target = MatchTarget::new(
+            "Live It Up",
+            vec!["Will Smith".to_owned()],
+            None,
+            Some(196_000),
+            None,
+        );
+        let upload = scored(
+            &target,
+            &candidate(
+                "Live It Up - Nicky Jam feat. Will Smith & Era Istrefi (2018 FIFA World Cup \
+                 Russia) (Official Audio)",
+                Some(197_000),
+            ),
+        );
+        assert_eq!(upload.artist, Some(1.0));
+        assert!(
+            upload.total >= DEFAULT_MIN_MATCH_SCORE,
+            "got {}",
+            upload.total
+        );
+
+        // A duo named with a separator still matches as one name.
+        assert_eq!(
+            credited_names("Simon & Garfunkel"),
+            vec!["Simon & Garfunkel", "Simon", "Garfunkel"]
+        );
     }
 }

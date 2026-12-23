@@ -327,6 +327,7 @@ fn progress(
         eta_secs: None,
         instance: None,
         failure_reason: None,
+        failure_detail: None,
         awaiting_source: false,
         park_reason: None,
         fast_start: false,

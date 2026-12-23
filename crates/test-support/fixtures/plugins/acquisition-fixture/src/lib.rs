@@ -11,6 +11,8 @@
 //! - `searchPolls` polls answer `running` before the search completes, and
 //!   `downloadQueuedPolls` plus `downloadRunningPolls` polls answer `queued`
 //!   and `running` before the download completes;
+//! - `cumulativeSearch` makes every `running` poll report all the candidates,
+//!   the way a backend that answers with everything found so far does;
 //! - `outputRoot` is the root the completed download lists, `staging` by
 //!   default and an import-root id when a backend downloads into one;
 //! - `scenario` is `normal`, `no-candidates` (an empty search),
@@ -19,6 +21,8 @@
 //!   `trickle` (a download that advances one byte per poll and never
 //!   completes) or `unavailable` (every call answers that the backend is not
 //!   answering);
+//! - `failTokens` names candidate tokens whose downloads the backend reports
+//!   as failed while the others download normally;
 //! - `pollFailures` is how many polls of a download answer an error before the
 //!   backend answers normally;
 //! - `lostToken` makes the first poll of a download report that the token is
@@ -50,6 +54,8 @@ struct Config {
     album_candidates: Vec<AlbumCandidateRecord>,
     /// How many polls answer `running` before a search completes.
     search_polls: u32,
+    /// Whether each `running` poll reports every candidate instead of none.
+    cumulative_search: bool,
     /// How many polls answer `queued` before a download starts running.
     download_queued_polls: u32,
     /// How many polls answer `running` before a download completes.
@@ -70,6 +76,8 @@ struct Config {
     /// How many polls of a download answer an error before the backend
     /// answers normally.
     poll_failures: u32,
+    /// Candidate tokens whose downloads fail whatever the scenario says.
+    fail_tokens: Vec<String>,
     /// Whether the first poll of a download reports an unknown token.
     lost_token: bool,
     /// Whether the provider can deliver bytes while downloading.
@@ -84,6 +92,7 @@ impl Default for Config {
             candidates: Vec::new(),
             album_candidates: Vec::new(),
             search_polls: 1,
+            cumulative_search: false,
             download_queued_polls: 1,
             download_running_polls: 2,
             download_bytes_per_poll: 5000,
@@ -93,6 +102,7 @@ impl Default for Config {
             match_suffix: None,
             scenario: Scenario::Normal,
             poll_failures: 0,
+            fail_tokens: Vec::new(),
             lost_token: false,
             progressive: false,
             granularities: vec!["track".to_string()],
@@ -203,6 +213,9 @@ struct SearchRecord {
     candidates: Vec<CandidateRecord>,
     /// The polls still to answer `running` before the search completes.
     polls_left: u32,
+    /// Whether each `running` poll reports every candidate.
+    #[serde(default)]
+    cumulative: bool,
 }
 
 /// The persisted state of a running download.
@@ -464,6 +477,7 @@ impl acquisition::Guest for AcquisitionFixture {
         let record = SearchRecord {
             candidates,
             polls_left: config.search_polls,
+            cumulative: config.cumulative_search,
         };
         let token = next_token("search")?;
         kv::set_json(&search_key(&token), &record, None)?;
@@ -482,6 +496,11 @@ impl acquisition::Guest for AcquisitionFixture {
         }
         record.polls_left -= 1;
         kv::set_json(&search_key(&search_token), &record, None)?;
+        if record.cumulative {
+            return Ok(SearchState::Running(
+                record.candidates.iter().map(to_candidate).collect(),
+            ));
+        }
         Ok(SearchState::Running(Vec::new()))
     }
 
@@ -511,7 +530,8 @@ impl acquisition::Guest for AcquisitionFixture {
             running_polls,
             bytes_per_poll: config.download_bytes_per_poll,
             total_bytes: config.download_bytes_per_poll * u64::from(running_polls),
-            failed: config.scenario == Scenario::DownloadFailure,
+            failed: config.scenario == Scenario::DownloadFailure
+                || config.fail_tokens.contains(&candidate_token),
             stalled: config.scenario == Scenario::Stalled,
             trickle: config.scenario == Scenario::Trickle,
             poll_errors: config.poll_failures,

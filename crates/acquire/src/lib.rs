@@ -51,6 +51,7 @@ pub mod orchestrator;
 pub mod path;
 pub mod playlist_add;
 pub mod prefetch;
+pub mod prewarm;
 pub mod profile;
 pub mod repo;
 pub mod save_folder;

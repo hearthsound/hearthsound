@@ -47,7 +47,7 @@ pub use genres::{
     get_top_songs,
 };
 pub use hs_acquisitions::{
-    hs_acquire, hs_cancel_acquisition, hs_get_acquisitions, hs_get_availability,
+    hs_acquire, hs_cancel_acquisition, hs_get_acquisitions, hs_get_availability, hs_prewarm,
 };
 pub use hs_discovery::{hs_get_recommended_albums, hs_get_similar_artist_albums};
 pub use hs_library::{

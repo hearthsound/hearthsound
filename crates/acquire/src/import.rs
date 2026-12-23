@@ -493,11 +493,11 @@ impl AcquisitionOrchestrator {
                             change: LibraryChange::Added,
                         }));
                     post_import(instance, &verified.file).await;
-                    let file_key = candidate
-                        .files
-                        .get(mapping.file_index as usize)
-                        .map(|offered| offered.name.clone())
-                        .unwrap_or_else(|| verified.file.path.clone());
+                    let file_key = offered_file_key(
+                        candidate,
+                        mapping.file_index as usize,
+                        &verified.file.path,
+                    );
                     self.check_play_import(
                         acquisition_id,
                         instance,
@@ -583,11 +583,8 @@ impl AcquisitionOrchestrator {
                 }
             };
             if row.priority != Priority::Play {
-                let file_key = candidate
-                    .files
-                    .get(mapping.file_index as usize)
-                    .map(|offered| offered.name.as_str())
-                    .unwrap_or(file.path.as_str());
+                let file_key = offered_file_key(candidate, mapping.file_index as usize, &file.path);
+                let file_key = file_key.as_str();
                 let mismatch = match self
                     .check_fingerprint(
                         instance,
@@ -917,10 +914,16 @@ impl AcquisitionOrchestrator {
         claimed_tier: QualityTier,
     ) -> Result<VerifiedFile, Rejection> {
         let path = &file.absolute_path;
+        // The listener sees the detail, so it names the file and never the
+        // server's staging path.
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
         if let Err(error) = verify_decodes(path, self.ffmpeg()).await {
             return Err(Rejection {
                 reason: FailureReason::VerificationFailed,
-                detail: format!("`{}` does not decode: {error}", path.display()),
+                detail: format!("The downloaded file `{name}` does not decode: {error}"),
             });
         }
         let probe = match probe(path).await {
@@ -928,7 +931,7 @@ impl AcquisitionOrchestrator {
             Err(error) => {
                 return Err(Rejection {
                     reason: FailureReason::VerificationFailed,
-                    detail: format!("`{}` cannot be probed: {error}", path.display()),
+                    detail: format!("The downloaded file `{name}` cannot be read: {error}"),
                 });
             }
         };
@@ -938,9 +941,10 @@ impl AcquisitionOrchestrator {
                 return Err(Rejection {
                     reason: FailureReason::VerificationFailed,
                     detail: format!(
-                        "`{}` lasts {} ms, which is more than {DURATION_TOLERANCE_MS} ms from the track's {catalog} ms",
-                        path.display(),
-                        probe.duration_ms
+                        "The copy found runs {}, but the song runs {}, so it is a different \
+                         recording.",
+                        minutes_seconds(probe.duration_ms as i64),
+                        minutes_seconds(catalog)
                     ),
                 });
             }
@@ -953,8 +957,8 @@ impl AcquisitionOrchestrator {
             return Err(Rejection {
                 reason: FailureReason::VerificationFailed,
                 detail: format!(
-                    "`{}` was claimed as {claimed_tier} but decodes as a lossy codec",
-                    path.display()
+                    "The downloaded file `{name}` was claimed as {claimed_tier} but decodes as a \
+                     lossy codec."
                 ),
             });
         }
@@ -1771,7 +1775,10 @@ fn id_value(ids: &[ExternalId], namespace: &str) -> Option<String> {
 ///
 /// The candidate's own name is what a later search compares, so a resolved
 /// output path is matched back to the candidate file it came from by its file
-/// name; an unmatched path falls back to itself.
+/// name. A download often names its output differently from the offer (a
+/// progressive backend writes `<id>.<ext>` into a per-download directory), so
+/// a candidate that offered exactly one file is keyed by that file; only an
+/// unmatched path of a multi-file candidate falls back to itself.
 ///
 /// # Parameters
 ///
@@ -1796,8 +1803,38 @@ fn candidate_file_key(candidate: &Candidate, file: &ResolvedFile) -> String {
                     .and_then(|name| name.to_str())
                     == name
         })
+        .or_else(|| only_offered_file(candidate))
         .map(|offered| offered.name.clone())
         .unwrap_or_else(|| file.path.clone())
+}
+
+/// Returns the key a candidate file is blocklisted under, by its position.
+///
+/// # Parameters
+///
+/// - `candidate`: the stored candidate, whose files name what was offered.
+/// - `index`: the position of the offered file the download produced.
+/// - `path`: the path the download reported, the key of last resort.
+///
+/// # Returns
+///
+/// The offered file's name at `index`, else the name of a candidate's only
+/// file, else `path`.
+fn offered_file_key(candidate: &Candidate, index: usize, path: &str) -> String {
+    candidate
+        .files
+        .get(index)
+        .or_else(|| only_offered_file(candidate))
+        .map(|offered| offered.name.clone())
+        .unwrap_or_else(|| path.to_owned())
+}
+
+/// Returns a candidate's file when it offered exactly one.
+fn only_offered_file(candidate: &Candidate) -> Option<&CandidateFile> {
+    match candidate.files.as_slice() {
+        [only] => Some(only),
+        _ => None,
+    }
 }
 
 /// Removes the staged copies of a rejected candidate.
@@ -2245,4 +2282,94 @@ fn mtime_millis(metadata: &std::fs::Metadata) -> i64 {
         .and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok())
         .and_then(|duration| i64::try_from(duration.as_millis()).ok())
         .unwrap_or(0)
+}
+
+/// Returns a length in milliseconds as minutes and seconds, such as `3:05`.
+///
+/// # Parameters
+///
+/// - `ms`: the length; a negative length counts as zero.
+///
+/// # Returns
+///
+/// The length, its seconds rounded down.
+fn minutes_seconds(ms: i64) -> String {
+    let seconds = ms.max(0) / 1000;
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hearthsound_core::providers::SourceInfo;
+
+    /// Builds a candidate that offers files with these names.
+    fn offering(names: &[&str]) -> Candidate {
+        Candidate {
+            token: "token".to_owned(),
+            title: "Song".to_owned(),
+            path: String::new(),
+            files: names
+                .iter()
+                .map(|name| CandidateFile {
+                    name: (*name).to_owned(),
+                    size: None,
+                    format: None,
+                    bitrate_kbps: None,
+                    sample_rate: None,
+                    bit_depth: None,
+                    duration_ms: None,
+                    track_index: None,
+                })
+                .collect(),
+            source: SourceInfo {
+                key: "youtube:channel".to_owned(),
+                speed_bps: None,
+                queue_length: None,
+                free_slot: None,
+            },
+        }
+    }
+
+    /// Builds the file a download produced at this staging-relative path.
+    fn produced(path: &str) -> ResolvedFile {
+        ResolvedFile {
+            root: "staging".to_owned(),
+            path: path.to_owned(),
+            absolute_path: PathBuf::from("/staging").join(path),
+            size: 1,
+            track_index: None,
+        }
+    }
+
+    #[test]
+    fn a_single_file_candidate_is_keyed_by_its_offered_name() {
+        // A progressive backend downloads into a fresh folder each time, so
+        // the produced path never repeats; the key has to be what the next
+        // search offers again, or a quarantined video is downloaded again.
+        let candidate = offering(&["Artist - Song.webm"]);
+        assert_eq!(
+            candidate_file_key(&candidate, &produced("3f1c2a/abc123.opus")),
+            "Artist - Song.webm"
+        );
+        assert_eq!(
+            offered_file_key(&candidate, 7, "3f1c2a/abc123.opus"),
+            "Artist - Song.webm"
+        );
+    }
+
+    #[test]
+    fn a_multi_file_candidate_keys_an_unmatched_path_by_itself() {
+        let candidate = offering(&["01 - One.flac", "02 - Two.flac"]);
+        assert_eq!(
+            candidate_file_key(&candidate, &produced("album/02 - Two.flac")),
+            "02 - Two.flac"
+        );
+        assert_eq!(
+            candidate_file_key(&candidate, &produced("album/cover.jpg")),
+            "album/cover.jpg"
+        );
+        assert_eq!(offered_file_key(&candidate, 1, "x"), "02 - Two.flac");
+        assert_eq!(offered_file_key(&candidate, 9, "x"), "x");
+    }
 }

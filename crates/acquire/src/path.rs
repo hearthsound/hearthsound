@@ -36,7 +36,7 @@ use crate::brackets;
 /// punctuation and a name without an extension (`01 - Title`) is left intact.
 const AUDIO_EXTENSIONS: &[&str] = &[
     "aac", "aif", "aifc", "aiff", "alac", "ape", "dff", "dsf", "flac", "m4a", "mka", "mp3", "mp4",
-    "mpc", "oga", "ogg", "opus", "tta", "wav", "wave", "wma", "wv",
+    "mpc", "oga", "ogg", "opus", "tta", "wav", "wave", "weba", "webm", "wma", "wv",
 ];
 
 /// Directory names that carry no artist or album information.
@@ -132,6 +132,14 @@ pub fn derive_tags(path: &str) -> DerivedTags {
     let stem = strip_extension(file);
     let (track_number, rest) = split_track_number(stem);
     let (stem_artist, title) = split_artist_title(&rest);
+    // An upload named `Artist | 07 Title` numbers the title after the artist.
+    let (track_number, title) = match (track_number, &stem_artist) {
+        (None, Some(_)) => match split_track_number(&title) {
+            (Some(number), rest) if !rest.is_empty() => (Some(number), rest),
+            _ => (None, title),
+        },
+        _ => (track_number, title),
+    };
     let (parent_artist, album) = parent_tags(directories, stem_artist.is_some());
     DerivedTags {
         title: non_empty(title.trim()),
@@ -221,15 +229,24 @@ fn parent_name(segment: &str) -> Option<ParentName> {
     }
 }
 
-/// Splits `text` into an artist and a title around the first `" - "`.
+/// The separators between an artist and a title: a hyphen, an en dash, an em
+/// dash or a vertical bar, each with spaces around it.
+const NAME_SEPARATORS: [&str; 4] = [" - ", " \u{2013} ", " \u{2014} ", " | "];
+
+/// Splits `text` into an artist and a title around its first separator.
 ///
 /// A single hyphen without surrounding spaces is part of a name (`Jay-Z`), so
-/// only `" - "` separates the two fields.
+/// only one of the [`NAME_SEPARATORS`], spaces included, separates the two
+/// fields; when a name holds several, the first one does.
 fn split_artist_title(text: &str) -> (Option<String>, String) {
-    match text.find(" - ") {
-        Some(index) => {
+    let first = NAME_SEPARATORS
+        .iter()
+        .filter_map(|separator| text.find(separator).map(|index| (index, separator.len())))
+        .min_by_key(|(index, _)| *index);
+    match first {
+        Some((index, length)) => {
             let left = text[..index].trim();
-            let right = text[index + 3..].trim();
+            let right = text[index + length..].trim();
             (non_empty(left), right.to_owned())
         }
         None => (None, text.trim().to_owned()),
@@ -467,6 +484,39 @@ mod tests {
     }
 
     #[test]
+    fn reads_upload_names_with_other_separators() {
+        assert_tags(
+            "Marina And The Diamonds | 07 Hollywood (Full Length Audio) [The Family Jewels]",
+            Some("Marina And The Diamonds"),
+            None,
+            Some("Hollywood (Full Length Audio) [The Family Jewels]"),
+            Some(7),
+        );
+        assert_tags(
+            "Sigur R\u{f3}s \u{2013} Hopp\u{ed}polla",
+            Some("Sigur R\u{f3}s"),
+            None,
+            Some("Hopp\u{ed}polla"),
+            None,
+        );
+        assert_tags(
+            "MARINA - Hollywood | Lyrics",
+            Some("MARINA"),
+            None,
+            Some("Hollywood | Lyrics"),
+            None,
+        );
+        // A title that is only a number keeps it.
+        assert_tags(
+            "Taylor Swift - 22",
+            Some("Taylor Swift"),
+            None,
+            Some("22"),
+            None,
+        );
+    }
+
+    #[test]
     fn keeps_hyphens_inside_names() {
         assert_tags(
             "Jay-Z/01 - 99 Problems.flac",
@@ -611,6 +661,10 @@ mod tests {
         assert_eq!(strip_extension("Song.FLAC"), "Song");
         assert_eq!(strip_extension("Song"), "Song");
         assert_eq!(strip_extension("Song.txt"), "Song.txt");
+        assert_eq!(
+            strip_extension("Artist - Song (Official Audio).webm"),
+            "Artist - Song (Official Audio)"
+        );
         assert_eq!(strip_extension(".flac"), ".flac");
     }
 }

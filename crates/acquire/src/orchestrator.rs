@@ -103,6 +103,10 @@ const PARK_RETRY_BASE: Duration = Duration::from_secs(60);
 /// The longest wait between two retries of the same parked acquisition.
 const PARK_RETRY_MAX: Duration = Duration::from_secs(3_600);
 
+/// The staging folder the fast-start and prewarm folders of an earlier process
+/// are moved into, to be deleted in the background.
+const ORPHANED_DIR: &str = "orphaned";
+
 /// Returns how long a parked acquisition waits before its next attempt.
 ///
 /// # Parameters
@@ -465,6 +469,9 @@ pub struct AcquisitionProgress {
     pub instance: Option<String>,
     /// Why the acquisition failed, when it has failed.
     pub failure_reason: Option<FailureReason>,
+    /// What the server tried before the acquisition failed, in plain words,
+    /// when it has failed and recorded it.
+    pub failure_detail: Option<String>,
     /// Whether the acquisition is parked and waiting for an acquisition source.
     ///
     /// The state of a parked acquisition is `queued`, which on its own says the
@@ -718,6 +725,8 @@ struct Inner {
     download_budgets: crate::budget::DownloadBudgets,
     /// The live fast-start sessions, keyed by acquisition id.
     fast_starts: Mutex<HashMap<Uuid, Arc<FastStartSession>>>,
+    /// The tracks whose fast-start video was resolved ahead of play.
+    prewarms: crate::prewarm::Prewarms,
     /// Worker slots released early by a hopeless download's fast-start
     /// fallback, so the task's end does not release them a second time.
     early_released: Mutex<HashSet<Uuid>>,
@@ -809,6 +818,7 @@ impl AcquisitionOrchestrator {
         events: Arc<EventBus>,
         storage: AcquisitionStorage,
     ) -> AcquisitionOrchestrator {
+        set_aside_orphans(&storage.staging_root);
         let library = LibraryRepository::new(&database);
         let repository = AcquisitionRepository::new(&database);
         let save_folders = SaveFolders::new(
@@ -845,6 +855,7 @@ impl AcquisitionOrchestrator {
                 search_budgets: crate::budget::InstanceBudgets::new(),
                 download_budgets: crate::budget::DownloadBudgets::new(),
                 fast_starts: Mutex::new(HashMap::new()),
+                prewarms: crate::prewarm::Prewarms::new(),
                 early_released: Mutex::new(HashSet::new()),
                 started: AtomicBool::new(false),
                 notify: Notify::new(),
@@ -1008,6 +1019,11 @@ impl AcquisitionOrchestrator {
         &self,
     ) -> MutexGuard<'_, HashMap<Uuid, Arc<FastStartSession>>> {
         lock(&self.inner.fast_starts)
+    }
+
+    /// Returns the tracks whose fast-start video was resolved ahead of play.
+    pub(crate) fn prewarms(&self) -> &crate::prewarm::Prewarms {
+        &self.inner.prewarms
     }
 
     /// Returns the root per-acquisition staging directories are created under.
@@ -1274,6 +1290,7 @@ impl AcquisitionOrchestrator {
             eta_secs: None,
             instance: None,
             failure_reason: None,
+            failure_detail: None,
             awaiting_source: parked.is_some(),
             park_reason: parked,
             fast_start: false,
@@ -1766,6 +1783,7 @@ impl AcquisitionOrchestrator {
             eta_secs: None,
             instance: None,
             failure_reason: None,
+            failure_detail: None,
             awaiting_source: parked.is_some(),
             park_reason: parked,
             fast_start: false,
@@ -1878,12 +1896,15 @@ impl AcquisitionOrchestrator {
         }
         let this = Arc::clone(self);
         tokio::spawn(async move {
-            let fast_root = this.staging_root().join(FAST_START_DIR);
-            if let Err(error) = tokio::fs::remove_dir_all(&fast_root).await
+            // The folders an earlier process left behind were moved aside
+            // while the orchestrator was built; nothing of this process
+            // writes there, so they can go at any pace.
+            let orphaned = this.staging_root().join(ORPHANED_DIR);
+            if let Err(error) = tokio::fs::remove_dir_all(&orphaned).await
                 && error.kind() != std::io::ErrorKind::NotFound
             {
                 tracing::warn!(
-                    path = %fast_root.display(),
+                    path = %orphaned.display(),
                     %error,
                     "an old fast-start staging directory could not be removed"
                 );
@@ -2217,8 +2238,11 @@ impl AcquisitionOrchestrator {
                     SearchOutcome::AlbumPlanned { .. } => return Ok(()),
                     // The lossless search found nothing and the fast-start
                     // session can keep the file it already downloaded.
-                    SearchOutcome::Hopeless(reason) => {
-                        match self.fall_back_to_fast_start(&row, reason, None).await? {
+                    SearchOutcome::Hopeless(reason, summary) => {
+                        match self
+                            .fall_back_to_fast_start(&row, reason, Some(&summary))
+                            .await?
+                        {
                             DownloadOutcome::Ready
                             | DownloadOutcome::Stopped
                             | DownloadOutcome::Cancelled => return Ok(()),
@@ -2329,7 +2353,7 @@ impl AcquisitionOrchestrator {
                 SearchOutcome::AwaitingSource => {
                     return self.park(&row, "no acquisition source is configured").await;
                 }
-                SearchOutcome::Failed(reason) | SearchOutcome::Hopeless(reason) => {
+                SearchOutcome::Failed(reason) | SearchOutcome::Hopeless(reason, _) => {
                     return self
                         .fail_album_acquisition(
                             &row,
@@ -2707,6 +2731,7 @@ impl AcquisitionOrchestrator {
         let mut progress = self.progress_of_row(&row, row.priority);
         progress.state = AcquisitionState::Failed;
         progress.failure_reason = Some(reason);
+        progress.failure_detail = detail.map(str::to_owned);
         self.announce(&progress);
         if let Some(track_id) = row.track_id {
             self.publish_availability(track_id, Availability::Unavailable, None);
@@ -3307,6 +3332,7 @@ impl AcquisitionOrchestrator {
             eta_secs: None,
             instance: None,
             failure_reason,
+            failure_detail: None,
             awaiting_source: false,
             park_reason: None,
             fast_start,
@@ -3389,6 +3415,7 @@ impl AcquisitionOrchestrator {
                 eta_secs: progress.eta_secs,
                 instance: progress.instance.clone(),
                 failure_reason: progress.failure_reason,
+                failure_detail: progress.failure_detail.clone(),
                 awaiting_source: progress.awaiting_source,
                 fast_start: progress.fast_start,
                 park_reason: progress.park_reason,
@@ -3449,6 +3476,11 @@ impl AcquisitionOrchestrator {
                 .and_then(crate::download::StoredProgress::eta_secs),
             instance: row.instance_id.and_then(|id| self.instance_slug(id)),
             failure_reason: row.failure_reason,
+            failure_detail: if row.state == AcquisitionState::Failed {
+                row.error_detail.clone()
+            } else {
+                None
+            },
             awaiting_source: row.state == AcquisitionState::Queued && row.park_reason.is_some(),
             park_reason: row.park_reason,
             fast_start: self.fast_start_playable(row.id),
@@ -3611,6 +3643,38 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Moves the fast-start and prewarm folders an earlier process left aside.
+///
+/// Fast-start sessions and prewarms live in memory only, so what an earlier
+/// process left in their staging folders is orphaned. Moving the folders is a
+/// rename, cheap enough to do while the orchestrator is built - before any
+/// session or prewarm of this process can create them - and
+/// [`AcquisitionOrchestrator::start`] deletes them in the background, so the
+/// cleanup can never delete the work of the running process.
+///
+/// # Parameters
+///
+/// - `staging_root`: the root the per-acquisition staging folders live in.
+fn set_aside_orphans(staging_root: &Path) {
+    let aside = staging_root.join(ORPHANED_DIR);
+    for dir in [FAST_START_DIR, crate::prewarm::PREWARM_DIR] {
+        let root = staging_root.join(dir);
+        if std::fs::symlink_metadata(&root).is_err() {
+            continue;
+        }
+        let target = aside.join(format!("{dir}-{}", Uuid::now_v7()));
+        if let Err(error) =
+            std::fs::create_dir_all(&aside).and_then(|()| std::fs::rename(&root, &target))
+        {
+            tracing::warn!(
+                path = %root.display(),
+                %error,
+                "an old fast-start staging directory could not be moved aside"
+            );
+        }
+    }
 }
 
 /// Reads a read-write lock, ignoring poisoning.

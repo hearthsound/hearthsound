@@ -728,7 +728,8 @@ pub struct Candidate {
 /// The state of a running search.
 ///
 /// The core accumulates candidates across polls and across instances; the
-/// plugin neither scores nor ranks them.
+/// plugin neither scores nor ranks them. A poll may repeat candidates an
+/// earlier poll returned, and the core keeps one candidate per token.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SearchState {
     /// The search is still running; the candidates found so far.

@@ -775,7 +775,7 @@ impl AcquisitionOrchestrator {
                 Ok(DownloadOutcome::Stopped)
             }
             SearchOutcome::Failed(_)
-            | SearchOutcome::Hopeless(_)
+            | SearchOutcome::Hopeless(..)
             | SearchOutcome::Cancelled
             | SearchOutcome::AlbumPlanned { .. } => {
                 let detail =
@@ -1579,11 +1579,13 @@ impl AcquisitionOrchestrator {
 
     /// Takes one of an instance's download slots for an attempt.
     ///
-    /// The slot is taken without waiting when one is free. When none is, an
-    /// interactive request preempts the instance's least urgent bulk download -
-    /// each in-flight download at most once per attempt, so two interactive
-    /// requests preempt two different ones - and then waits for the slot, which
-    /// the preempted download releases as soon as it is woken.
+    /// The slot is taken without waiting when one is free and no interactive
+    /// request waits for it. When none is, an interactive request queues as a
+    /// waiter, preempts the instance's least urgent bulk download - each
+    /// in-flight download at most once per attempt, so two interactive requests
+    /// preempt two different ones - and then waits for the slot, which the
+    /// preempted download releases as soon as it is woken and which no bulk
+    /// caller may take while the request waits.
     ///
     /// # Parameters
     ///
@@ -1605,9 +1607,12 @@ impl AcquisitionOrchestrator {
         if !must_wait && let Some(permit) = slots.try_acquire() {
             return permit;
         }
-        if RequestClass::from_priority(row.priority).is_interactive()
-            && let Some(victim) = self.download_budgets().preempt(instance.id(), row.priority)
-        {
+        if !RequestClass::from_priority(row.priority).is_interactive() {
+            return slots.acquire(None).await;
+        }
+        // The request queues first, so the slot the victim gives back is its.
+        let waiter = slots.queue_interactive();
+        if let Some(victim) = self.download_budgets().preempt(instance.id(), row.priority) {
             tracing::info!(
                 acquisition = %victim,
                 instance = instance.slug().as_str(),
@@ -1615,7 +1620,7 @@ impl AcquisitionOrchestrator {
                 "preempted a bulk download for an interactive request"
             );
         }
-        slots.acquire().await
+        slots.acquire(Some(waiter)).await
     }
 
     /// Starts a candidate's download and polls it until it ends.

@@ -515,6 +515,10 @@ pub mod keys {
     /// `if_eta_exceeds`.
     pub const ACQUISITION_FAST_START_ETA_THRESHOLD_SECS: SettingKey<i64> =
         SettingKey::new("acquisition.fast_start.eta_threshold_secs");
+    /// Whether tracks a listener is about to play have their fast-start video
+    /// resolved ahead of time.
+    pub const ACQUISITION_FAST_START_PREWARM: SettingKey<bool> =
+        SettingKey::new("acquisition.fast_start.prewarm");
 
     /// Whether upcoming queue items are prefetched.
     pub const PREFETCH_ENABLED: SettingKey<bool> = SettingKey::new("prefetch.enabled");
@@ -1025,6 +1029,12 @@ impl SettingsRegistry {
                     SettingKind::Integer { min: 0, max: 3_600 },
                     SettingValue::Integer(20),
                     "Expected lossless wait in seconds above which a fast start runs under `if_eta_exceeds`",
+                ),
+                def(
+                    keys::ACQUISITION_FAST_START_PREWARM,
+                    SettingKind::Bool,
+                    SettingValue::Bool(true),
+                    "Whether the fast-start video of tracks shown to a listener is resolved before they press play, so playback starts in under a second; applies only while fast start is enabled",
                 ),
                 def(
                     keys::TOOLS_YT_DLP_PATH,

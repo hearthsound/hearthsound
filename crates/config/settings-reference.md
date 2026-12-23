@@ -27,6 +27,7 @@ Each setting is read by env > file > database > default.
 | `acquisition.fast_start.instance` | `app.hearthsound.ytdlp` | Slug or plugin id of the progressive acquisition instance a fast start downloads through |
 | `acquisition.fast_start.when` | `if_eta_exceeds` | When a fast start runs: always, or only when the lossless download is not expected within the threshold | always, if_eta_exceeds |
 | `acquisition.fast_start.eta_threshold_secs` | 20 | Expected lossless wait in seconds above which a fast start runs under `if_eta_exceeds` | 0..=3600 |
+| `acquisition.fast_start.prewarm` | true | Whether the fast-start video of tracks shown to a listener is resolved before they press play, so playback starts in under a second; applies only while fast start is enabled |
 
 ## artwork
 

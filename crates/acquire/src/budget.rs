@@ -43,13 +43,19 @@ pub const SEARCH_BURST: u32 = 10;
 /// many start per hour. The limiter is only consulted for `queue`, `background`
 /// and `upgrade` searches; a `play` or `next` search is limited by the
 /// semaphore alone, because a user is waiting and the account's search rate is
-/// protected by throttling the bulk work instead.
+/// protected by throttling the bulk work instead. Prewarm searches, which a
+/// listener looking at the screen causes, skip the limiter like a `play`
+/// search, and hold at most one search slot fewer than the instance allows,
+/// so a listener who presses play always finds a slot.
 #[derive(Clone)]
 pub(crate) struct SearchBudget {
     /// How many searches may run at once.
     pub(crate) searches: Arc<Semaphore>,
     /// How many searches may start per hour, with a burst of [`SEARCH_BURST`].
     pub(crate) hourly: Arc<DefaultDirectRateLimiter>,
+    /// How many prewarm searches may run at once: one fewer than `searches`
+    /// allows, and at least one.
+    pub(crate) prewarms: Arc<Semaphore>,
     /// How many searches run at once, as configured.
     max_concurrent_searches: u32,
     /// How many searches start per hour, as configured.
@@ -73,6 +79,7 @@ impl SearchBudget {
             NonZeroU32::new(SEARCH_BURST.min(searches_per_hour.max(1))).unwrap_or(NonZeroU32::MIN);
         SearchBudget {
             searches: Arc::new(Semaphore::new(permits)),
+            prewarms: Arc::new(Semaphore::new(permits.saturating_sub(1).max(1))),
             hourly: Arc::new(RateLimiter::direct(
                 Quota::per_hour(per_hour).allow_burst(burst),
             )),
@@ -120,13 +127,29 @@ struct InFlightDownload {
 /// raise wakes the waiters, and a lower limit simply stops handing out permits
 /// until enough attempts have ended. A permit is a count of one download, so
 /// the permits already taken keep counting against the new limit.
+///
+/// A slot that frees up while an interactive request waits belongs to that
+/// request. The interactive request preempted a bulk download to get it, so
+/// neither the preempted download's retry nor a newcomer may take it: a caller
+/// that is not waiting yet takes a free slot only when no interactive request
+/// waits, and a waiting bulk caller only under the same condition. Every
+/// release wakes all waiters to look again, since a single wake-up could land
+/// on a bulk waiter that must leave the slot alone.
 pub(crate) struct InstanceSlots {
-    /// How many downloads may run at once, as configured.
-    limit: Mutex<u32>,
-    /// How many downloads are running.
-    in_use: Mutex<u32>,
+    /// The limit, the running downloads and the interactive waiters.
+    state: Mutex<SlotState>,
     /// Wakes the waiters when a slot frees up or the limit rises.
     freed: Notify,
+}
+
+/// The counters of one instance's download slots.
+struct SlotState {
+    /// How many downloads may run at once, as configured.
+    limit: u32,
+    /// How many downloads are running.
+    in_use: u32,
+    /// How many interactive requests are waiting for a slot.
+    interactive_waiting: u32,
 }
 
 impl InstanceSlots {
@@ -138,8 +161,11 @@ impl InstanceSlots {
     ///   because a budget that admits nothing could never recover.
     fn new(limit: u32) -> Arc<InstanceSlots> {
         Arc::new(InstanceSlots {
-            limit: Mutex::new(limit.max(1)),
-            in_use: Mutex::new(0),
+            state: Mutex::new(SlotState {
+                limit: limit.max(1),
+                in_use: 0,
+                interactive_waiting: 0,
+            }),
             freed: Notify::new(),
         })
     }
@@ -155,54 +181,108 @@ impl InstanceSlots {
     /// - `limit`: the configured `maxConcurrent`.
     fn set_limit(&self, limit: u32) {
         let limit = limit.max(1);
-        let previous = std::mem::replace(&mut *lock(&self.limit), limit);
+        let previous = std::mem::replace(&mut lock(&self.state).limit, limit);
         if limit > previous {
             self.freed.notify_waiters();
         }
     }
 
-    /// Takes a slot when one is free.
+    /// Takes a slot when one is free and no interactive request is waiting.
     ///
     /// # Returns
     ///
     /// The permit, which the caller holds for the whole attempt, or `None` when
-    /// the instance is at its limit.
+    /// the instance is at its limit or a waiting interactive request is owed
+    /// the next slot.
     pub(crate) fn try_acquire(self: &Arc<Self>) -> Option<SlotPermit> {
-        let limit = *lock(&self.limit);
-        let mut in_use = lock(&self.in_use);
-        if *in_use >= limit {
-            return None;
-        }
-        *in_use += 1;
-        Some(SlotPermit {
+        self.take(false)
+    }
+
+    /// Counts an interactive request among the waiters.
+    ///
+    /// The request queues before it preempts a bulk download, so the slot the
+    /// victim gives back cannot be taken by anyone else in between.
+    ///
+    /// # Returns
+    ///
+    /// The request's place, to pass to [`InstanceSlots::acquire`].
+    pub(crate) fn queue_interactive(self: &Arc<Self>) -> InteractiveWaiter {
+        lock(&self.state).interactive_waiting += 1;
+        InteractiveWaiter {
             slots: Arc::clone(self),
-        })
+        }
     }
 
     /// Waits for a free slot.
     ///
+    /// An interactive caller stays counted as waiting until it holds a slot or
+    /// its future is dropped, and while it does, no bulk caller takes a slot.
+    ///
+    /// # Parameters
+    ///
+    /// - `waiter`: the caller's place from [`InstanceSlots::queue_interactive`]
+    ///   when it serves a listener waiting to play, or `None` for bulk work.
+    ///
     /// # Returns
     ///
     /// The permit, once a slot was taken.
-    pub(crate) async fn acquire(self: &Arc<Self>) -> SlotPermit {
+    pub(crate) async fn acquire(self: &Arc<Self>, waiter: Option<InteractiveWaiter>) -> SlotPermit {
+        let interactive = waiter.is_some();
+        let _waiter = waiter;
         loop {
             let freed = self.freed.notified();
             tokio::pin!(freed);
             // Registering before the attempt is what closes the window in which
             // a release would be lost between the check and the wait.
             freed.as_mut().enable();
-            if let Some(permit) = self.try_acquire() {
+            if let Some(permit) = self.take(interactive) {
                 return permit;
             }
             freed.await;
         }
     }
+
+    /// Takes a slot when the caller may have one.
+    ///
+    /// # Parameters
+    ///
+    /// - `waiting_interactive`: whether the caller is an interactive request
+    ///   counted among the waiters, which may take any free slot.
+    fn take(self: &Arc<Self>, waiting_interactive: bool) -> Option<SlotPermit> {
+        let mut state = lock(&self.state);
+        if state.in_use >= state.limit || (!waiting_interactive && state.interactive_waiting > 0) {
+            return None;
+        }
+        state.in_use += 1;
+        Some(SlotPermit {
+            slots: Arc::clone(self),
+        })
+    }
+}
+
+/// One interactive request's place among an instance's slot waiters.
+///
+/// Dropping it - when the request got its slot or gave up waiting - removes
+/// the request from the count and wakes the bulk waiters it held back.
+pub(crate) struct InteractiveWaiter {
+    /// The slots the request waits for.
+    slots: Arc<InstanceSlots>,
+}
+
+impl Drop for InteractiveWaiter {
+    /// Removes the request from the count of interactive waiters.
+    fn drop(&mut self) {
+        let mut state = lock(&self.slots.state);
+        state.interactive_waiting = state.interactive_waiting.saturating_sub(1);
+        drop(state);
+        self.slots.freed.notify_waiters();
+    }
 }
 
 /// One download's hold on an instance's slots.
 ///
-/// Dropping the permit gives the slot back and wakes one waiter, which is what
-/// lets a preempted or finished attempt hand its place to the next one.
+/// Dropping the permit gives the slot back and wakes the waiters, which is
+/// what lets a preempted or finished attempt hand its place to the next one.
 pub(crate) struct SlotPermit {
     /// The slots the permit was taken from.
     slots: Arc<InstanceSlots>,
@@ -211,10 +291,10 @@ pub(crate) struct SlotPermit {
 impl Drop for SlotPermit {
     /// Gives the slot back.
     fn drop(&mut self) {
-        let mut in_use = lock(&self.slots.in_use);
-        *in_use = in_use.saturating_sub(1);
-        drop(in_use);
-        self.slots.freed.notify_one();
+        let mut state = lock(&self.slots.state);
+        state.in_use = state.in_use.saturating_sub(1);
+        drop(state);
+        self.slots.freed.notify_waiters();
     }
 }
 

@@ -363,7 +363,11 @@ async fn a_cooling_down_track_answers_its_latest_acquisition() {
         .acquisitions()
         .unwrap()
         .repository()
-        .fail(id, FailureReason::NoCandidates, None)
+        .fail(
+            id,
+            FailureReason::NoCandidates,
+            Some("Searched yt-dlp: found nothing."),
+        )
         .await
         .unwrap();
     {
@@ -398,6 +402,13 @@ async fn a_cooling_down_track_answers_its_latest_acquisition() {
     );
     assert!(
         probe.body.contains("\"failureReason\":\"no-candidates\""),
+        "{}",
+        probe.body
+    );
+    assert!(
+        probe
+            .body
+            .contains("\"failureDetail\":\"Searched yt-dlp: found nothing.\""),
         "{}",
         probe.body
     );
@@ -545,6 +556,56 @@ async fn acquire_answers_error_10_without_an_id() {
     )
     .await;
     assert_error(&probe, 10);
+}
+
+#[tokio::test]
+async fn prewarm_answers_error_70_without_the_vendor_flag() {
+    let (fixture, _seeded, _album, tracks) = fixture().await;
+    let app = fixture.app();
+
+    let probe = get(
+        &app,
+        &format!(
+            "/rest/hsPrewarm?apiKey={}&id={}",
+            fixture.api_key, tracks[0]
+        ),
+    )
+    .await;
+    assert_error(&probe, 70);
+}
+
+#[tokio::test]
+async fn prewarm_answers_error_10_without_an_id() {
+    let (fixture, _seeded, _album, _tracks) = fixture().await;
+    let app = fixture.app();
+
+    let probe = get(
+        &app,
+        &format!("/rest/hsPrewarm?apiKey={}&hearthsound=1", fixture.api_key),
+    )
+    .await;
+    assert_error(&probe, 10);
+}
+
+#[tokio::test]
+async fn prewarm_queues_nothing_while_fast_start_is_off() {
+    let (fixture, _seeded, _album, tracks) = fixture().await;
+    let app = fixture.app();
+
+    let probe = get(
+        &app,
+        &format!(
+            "/rest/hsPrewarm?apiKey={}&hearthsound=1&f=json&id={}&id={}",
+            fixture.api_key, tracks[0], tracks[1]
+        ),
+    )
+    .await;
+    assert_ok(&probe);
+    assert!(
+        probe.body.contains("\"prewarm\":{\"queued\":0}"),
+        "{}",
+        probe.body
+    );
 }
 
 #[tokio::test]

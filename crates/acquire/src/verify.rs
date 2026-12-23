@@ -193,11 +193,12 @@ impl AcquisitionOrchestrator {
         match result.verdict {
             Verdict::Match => Ok(None),
             Verdict::Unknown => {
+                let reason = result.detail.as_deref().unwrap_or("no reason given");
                 self.log_message(
                     acquisition_id,
                     row.state,
                     &format!(
-                        "the verification service could not identify `{}`; the file passes",
+                        "the verification service could not identify `{}`; the file passes: {reason}",
                         file.path
                     ),
                 )
@@ -393,10 +394,13 @@ impl AcquisitionOrchestrator {
         match result.verdict {
             Verdict::Match => Ok(None),
             Verdict::Unknown => {
+                let reason = result.detail.as_deref().unwrap_or("no reason given");
                 self.log_message(
                     acquisition_id,
                     row.state,
-                    "the verification service could not identify the imported file; it stays",
+                    &format!(
+                        "the verification service could not identify the imported file; it stays: {reason}"
+                    ),
                 )
                 .await?;
                 Ok(None)

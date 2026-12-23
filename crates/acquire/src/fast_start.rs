@@ -60,6 +60,39 @@ pub(crate) const FAST_START_DIR: &str = "fast-start";
 /// How often the fast-start poll loop checks for cancellation.
 const STOP_CHECK: Duration = Duration::from_millis(50);
 
+/// How often a fast-start session polls its search and its download until the
+/// file is playable.
+///
+/// A listener is waiting for the first audio, so the interactive poll
+/// interval (`acquisition.poll_interval_ms.interactive`, 2 s by default) would
+/// add up to its whole length to the start. Once the file is playable the
+/// download is polled at the interactive interval again.
+pub(crate) const FAST_START_POLL: Duration = Duration::from_millis(50);
+
+/// How many fast-start candidates a session tries before it gives up.
+///
+/// A progressive source refuses some candidates (a video blocked in the
+/// server's region, a format the site will not serve), so the next one is
+/// tried while nothing is playing yet. Once a stream follows a file, the
+/// session cannot switch files and a failure ends it.
+pub const FAST_START_ATTEMPTS: usize = 3;
+
+/// How one fast-start candidate's download ended.
+#[derive(Debug)]
+enum FastAttempt {
+    /// The session is settled: the download completed, or the acquisition
+    /// ended or was cancelled, so another candidate cannot help.
+    Settled,
+    /// The candidate failed; another candidate may still work.
+    Failed {
+        /// Why the candidate failed.
+        detail: String,
+        /// Whether the candidate's file had already been announced playable,
+        /// so a stream may be following it.
+        playable: bool,
+    },
+}
+
 /// The lifecycle state of a fast-start session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SessionState {
@@ -91,8 +124,9 @@ pub(crate) enum FastStartFinish {
         /// The quality tier of the candidate.
         tier: QualityTier,
     },
-    /// The fast-start download failed or the session did not run.
-    Failed,
+    /// The fast-start download failed or the session did not run, with why in
+    /// plain words when the listener should hear it.
+    Failed(Option<String>),
 }
 
 /// A lease on a playable fast-start file.
@@ -230,6 +264,8 @@ pub(crate) struct FastStartSession {
     playing: Arc<OnceLock<Instant>>,
     /// The estimated duration of the track or chosen candidate.
     duration: Mutex<Option<Duration>>,
+    /// When the session was started, for the timing in its log lines.
+    started: Instant,
     /// The result the fallback path waits for.
     finish: watch::Sender<Option<FastStartFinish>>,
 }
@@ -251,17 +287,23 @@ impl FastStartSession {
     }
 
     /// Marks the session failed and wakes any fallback waiter.
-    fn fail(&self) {
+    ///
+    /// # Parameters
+    ///
+    /// - `why`: why the fast-start copy could not be had, in plain words, or
+    ///   `None` when the session was stopped and there is nothing to explain.
+    fn fail(&self, why: Option<String>) {
         self.set_state(SessionState::Failed);
         self.growing.send_replace(false);
-        self.finish.send_replace(Some(FastStartFinish::Failed));
+        self.finish.send_replace(Some(FastStartFinish::Failed(why)));
     }
 
     /// Marks the session skipped and wakes any fallback waiter.
     fn settle_skipped(&self) {
         self.set_state(SessionState::Skipped);
         self.growing.send_replace(false);
-        self.finish.send_replace(Some(FastStartFinish::Failed));
+        self.finish
+            .send_replace(Some(FastStartFinish::Failed(None)));
     }
 }
 
@@ -363,32 +405,15 @@ impl AcquisitionOrchestrator {
     /// - `id`: the acquisition to serve.
     /// - `track_id`: the track being acquired.
     pub(crate) fn start_fast_start(&self, id: Uuid, track_id: EntityId) {
-        let snapshot = self.settings().current();
-        if !snapshot
+        if !self
+            .settings()
+            .current()
             .get(keys::ACQUISITION_FAST_START_ENABLED)
             .unwrap_or(false)
         {
             return;
         }
-        let target = snapshot
-            .get(keys::ACQUISITION_FAST_START_INSTANCE)
-            .unwrap_or_default();
-        let instances = self.registry().layers(Layer::Acquisition);
-        let instance = instances
-            .iter()
-            .find(|instance| instance.slug().as_str() == target)
-            .cloned()
-            .or_else(|| {
-                instances
-                    .iter()
-                    .find(|instance| instance.plugin_id() == target.as_str())
-                    .cloned()
-            });
-        let Some(instance) = instance else {
-            tracing::warn!(
-                value = target.as_str(),
-                "the fast-start instance is not in the acquisition layer"
-            );
+        let Some(instance) = self.fast_start_target() else {
             return;
         };
         let fast_dir = self.fast_start_staging_dir(id);
@@ -415,6 +440,7 @@ impl AcquisitionOrchestrator {
             token: Mutex::new(None),
             playing: Arc::new(OnceLock::new()),
             duration: Mutex::new(None),
+            started: Instant::now(),
             finish,
         });
         {
@@ -424,10 +450,51 @@ impl AcquisitionOrchestrator {
             }
             sessions.insert(id, Arc::clone(&session));
         }
+        tracing::info!(
+            acquisition = %id,
+            track = %track_id,
+            instance = session.instance.slug().as_str(),
+            "started a fast-start session"
+        );
         let this = self.clone();
         tokio::spawn(async move {
             this.run_fast_start(session).await;
         });
+    }
+
+    /// Returns the acquisition instance fast starts download through.
+    ///
+    /// `acquisition.fast_start.instance` names an instance slug or, failing
+    /// that, a plugin id, whose first instance in layer order is taken.
+    ///
+    /// # Returns
+    ///
+    /// The instance, or `None` (logged) when the acquisition layer has none
+    /// the setting names.
+    pub(crate) fn fast_start_target(&self) -> Option<Arc<RegistryInstance>> {
+        let target = self
+            .settings()
+            .current()
+            .get(keys::ACQUISITION_FAST_START_INSTANCE)
+            .unwrap_or_default();
+        let instances = self.registry().layers(Layer::Acquisition);
+        let instance = instances
+            .iter()
+            .find(|instance| instance.slug().as_str() == target)
+            .cloned()
+            .or_else(|| {
+                instances
+                    .iter()
+                    .find(|instance| instance.plugin_id() == target.as_str())
+                    .cloned()
+            });
+        if instance.is_none() {
+            tracing::warn!(
+                value = target.as_str(),
+                "the fast-start instance is not in the acquisition layer"
+            );
+        }
+        instance
     }
 
     /// Runs one fast-start session to its end and cleans up after it.
@@ -442,7 +509,7 @@ impl AcquisitionOrchestrator {
                 %error,
                 "the fast-start session failed"
             );
-            session.fail();
+            session.fail(Some(format!("An error stopped it: {error}.")));
         }
         self.finish_fast_start(&session).await;
     }
@@ -468,6 +535,11 @@ impl AcquisitionOrchestrator {
             session.settle_skipped();
             return Ok(());
         }
+        // A prewarm of this track hands over its search: the staging folder it
+        // wrote the extraction into becomes this session's staging directory.
+        let prewarmed = self
+            .take_prewarm(session.track_id, session.instance.id(), &session.fast_dir)
+            .await;
         tokio::fs::create_dir_all(&session.fast_dir)
             .await
             .map_err(|source| AcquireError::Io {
@@ -481,7 +553,7 @@ impl AcquisitionOrchestrator {
                 instance = session.instance.slug().as_str(),
                 "the fast-start instance has no acquisition provider"
             );
-            session.fail();
+            session.fail(Some("Its source cannot download.".to_owned()));
             return Ok(());
         };
         match provider.get_capabilities(&context).await {
@@ -502,23 +574,47 @@ impl AcquisitionOrchestrator {
                     %error,
                     "the fast-start instance could not report its capabilities"
                 );
-                session.fail();
+                session.fail(Some(format!("Its source did not answer: {error}.")));
                 return Ok(());
             }
         }
 
-        let Some(scored) = self
-            .search_fast_start(&row, &session.instance, &context)
-            .await?
-        else {
+        let mut excluded: HashSet<crate::blocklist::BlockedFile> = HashSet::new();
+        let prewarm_used = prewarmed.is_some();
+        let (candidates, searched) = match prewarmed {
+            Some(candidates) => (candidates, None),
+            None => {
+                let found = self
+                    .search_fast_start(
+                        session.track_id,
+                        &session.instance,
+                        &context,
+                        &excluded,
+                        self.stop_signal(session.id),
+                    )
+                    .await?;
+                (found.candidates, Some(found.summary))
+            }
+        };
+        let Some(best) = candidates.first() else {
             tracing::info!(
                 acquisition = %session.id,
                 instance = session.instance.slug().as_str(),
+                elapsed_ms = session.started.elapsed().as_millis() as u64,
                 "the fast-start search found no candidate"
             );
-            session.fail();
+            session.fail(searched);
             return Ok(());
         };
+        tracing::info!(
+            acquisition = %session.id,
+            instance = session.instance.slug().as_str(),
+            candidates = candidates.len(),
+            best = best.candidate.title.as_str(),
+            prewarmed = prewarm_used,
+            elapsed_ms = session.started.elapsed().as_millis() as u64,
+            "the fast-start search selected candidates"
+        );
         let track_duration = self
             .library()
             .get_track(session.track_id)
@@ -526,8 +622,7 @@ impl AcquisitionOrchestrator {
             .and_then(|track| track.duration_ms)
             .map(|ms| Duration::from_millis(ms.max(0) as u64));
         let duration = track_duration.or_else(|| {
-            scored
-                .candidate
+            best.candidate
                 .files
                 .first()
                 .and_then(|file| file.duration_ms)
@@ -558,7 +653,7 @@ impl AcquisitionOrchestrator {
                         .eta_secs
                         .is_some_and(|eta| i64::from(eta) <= threshold)
                 {
-                    tracing::debug!(
+                    tracing::info!(
                         acquisition = %session.id,
                         eta_secs = ?snapshot.eta_secs,
                         threshold,
@@ -575,14 +670,15 @@ impl AcquisitionOrchestrator {
         let permit = match slots.try_acquire() {
             Some(permit) => permit,
             None => {
+                let waiter = slots.queue_interactive();
                 let _ = self
                     .download_budgets()
                     .preempt(session.instance.id(), Priority::Play);
                 let stop = self.stop_signal(session.id);
                 tokio::select! {
-                    permit = slots.acquire() => permit,
+                    permit = slots.acquire(Some(waiter)) => permit,
                     () = stop.notified() => {
-                        session.fail();
+                        session.fail(None);
                         return Ok(());
                     }
                 }
@@ -594,21 +690,120 @@ impl AcquisitionOrchestrator {
             session.instance.slug().as_str().to_owned(),
             Arc::clone(&provider),
         );
+        let mut queue: std::collections::VecDeque<crate::select::ScoredCandidate> =
+            candidates.into_iter().collect();
+        let mut attempt = 0;
+        let mut last_failure: Option<String> = None;
+        while let Some(scored) = queue.pop_front() {
+            attempt += 1;
+            match self
+                .download_fast_start(session, &provider, &context, &scored, attempt)
+                .await?
+            {
+                FastAttempt::Settled => return Ok(()),
+                FastAttempt::Failed { detail, playable } => {
+                    let retry = !playable && attempt < FAST_START_ATTEMPTS;
+                    tracing::warn!(
+                        acquisition = %session.id,
+                        instance = session.instance.slug().as_str(),
+                        candidate = scored.candidate.title.as_str(),
+                        attempt,
+                        detail = detail.as_str(),
+                        retry,
+                        "the fast-start download failed"
+                    );
+                    if !retry {
+                        session.fail(Some(format!("Its download failed: {detail}.")));
+                        return Ok(());
+                    }
+                    // An interactive search stops at its first usable
+                    // candidate, so the next one comes from searching again
+                    // without the candidates already tried.
+                    excluded.extend(
+                        scored
+                            .candidate
+                            .files
+                            .iter()
+                            .map(|file| (scored.candidate.source.key.clone(), file.name.clone())),
+                    );
+                    if queue.is_empty() {
+                        queue.extend(
+                            self.search_fast_start(
+                                session.track_id,
+                                &session.instance,
+                                &context,
+                                &excluded,
+                                self.stop_signal(session.id),
+                            )
+                            .await?
+                            .candidates,
+                        );
+                        if queue.is_empty() {
+                            tracing::info!(
+                                acquisition = %session.id,
+                                instance = session.instance.slug().as_str(),
+                                attempt,
+                                "the fast-start search found no other candidate"
+                            );
+                        }
+                    }
+                    last_failure = Some(detail);
+                }
+            }
+        }
+        session.fail(Some(match last_failure {
+            Some(detail) => {
+                format!("Its download failed: {detail}; no other upload was close enough.")
+            }
+            None => "No upload was close enough.".to_owned(),
+        }));
+        Ok(())
+    }
+
+    /// Downloads one fast-start candidate and follows it until it settles.
+    ///
+    /// The file is announced playable once [`PLAYABLE_BYTES`] of it are on
+    /// disk, which is when a waiting stream starts. A completed download
+    /// publishes the session's finish for the fallback path.
+    ///
+    /// # Parameters
+    ///
+    /// - `session`: the session the download serves.
+    /// - `provider`: the fast-start instance's acquisition provider.
+    /// - `context`: the session's acquisition context.
+    /// - `scored`: the candidate to download.
+    /// - `attempt`: the candidate's position among the session's attempts,
+    ///   counting from 1, for the log.
+    ///
+    /// # Returns
+    ///
+    /// [`FastAttempt::Settled`] when the download completed or the session
+    /// ended (the session is then completed or failed), and
+    /// [`FastAttempt::Failed`] when the candidate itself failed and was
+    /// cancelled, leaving the session to try another one.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database or settings error that stopped the poll loop.
+    async fn download_fast_start(
+        &self,
+        session: &Arc<FastStartSession>,
+        provider: &Arc<dyn hearthsound_core::providers::AcquisitionProvider>,
+        context: &AcquisitionContext,
+        scored: &crate::select::ScoredCandidate,
+        attempt: usize,
+    ) -> Result<FastAttempt, AcquireError> {
         let files: Vec<u32> = (0..scored.candidate.files.len() as u32).collect();
         let token = match provider
-            .start_download(&context, &scored.candidate.token, &files)
+            .start_download(context, &scored.candidate.token, &files)
             .await
         {
             Ok(token) => token,
             Err(error) => {
-                tracing::warn!(
-                    acquisition = %session.id,
-                    instance = session.instance.slug().as_str(),
-                    %error,
-                    "the fast-start download could not be started"
-                );
-                session.fail();
-                return Ok(());
+                return Ok(FastAttempt::Failed {
+                    detail: format!("the download could not be started: {error}"),
+                    playable: false,
+                });
             }
         };
         *lock(&session.token) = Some(token.clone());
@@ -632,23 +827,25 @@ impl AcquisitionOrchestrator {
         loop {
             let current = self.repository().get(session.id).await?;
             let Some(current) = current else {
-                provider.cancel_download(&context, &token).await;
-                session.fail();
-                return Ok(());
+                provider.cancel_download(context, &token).await;
+                session.fail(None);
+                return Ok(FastAttempt::Settled);
             };
             if current.state.is_terminal() && !session.fallback.load(Ordering::Acquire) {
-                provider.cancel_download(&context, &token).await;
-                session.fail();
-                return Ok(());
+                provider.cancel_download(context, &token).await;
+                session.fail(None);
+                return Ok(FastAttempt::Settled);
             }
-            let state = match provider.poll_download(&context, &token).await {
+            let state = match provider.poll_download(context, &token).await {
                 Ok(state) => {
                     poll_errors = 0;
                     state
                 }
                 Err(hearthsound_core::ProviderError::NotFound) => {
-                    session.fail();
-                    return Ok(());
+                    return Ok(FastAttempt::Failed {
+                        detail: "the instance no longer knows the download".to_owned(),
+                        playable: announced_playable,
+                    });
                 }
                 Err(error) if poll_errors < POLL_RETRY_LIMIT => {
                     poll_errors += 1;
@@ -662,23 +859,19 @@ impl AcquisitionOrchestrator {
                     tokio::select! {
                         () = tokio::time::sleep(poll_interval) => {}
                         () = stop.notified() => {
-                            provider.cancel_download(&context, &token).await;
-                            session.fail();
-                            return Ok(());
+                            provider.cancel_download(context, &token).await;
+                            session.fail(None);
+                            return Ok(FastAttempt::Settled);
                         }
                     }
                     continue;
                 }
                 Err(error) => {
-                    tracing::warn!(
-                        acquisition = %session.id,
-                        instance = session.instance.slug().as_str(),
-                        %error,
-                        "polling a fast-start download failed"
-                    );
-                    provider.cancel_download(&context, &token).await;
-                    session.fail();
-                    return Ok(());
+                    provider.cancel_download(context, &token).await;
+                    return Ok(FastAttempt::Failed {
+                        detail: format!("polling the download failed: {error}"),
+                        playable: announced_playable,
+                    });
                 }
             };
             match state {
@@ -692,7 +885,7 @@ impl AcquisitionOrchestrator {
                         last_progress = Instant::now();
                     }
                     if let Some(file) = progressive_file {
-                        match resolve_output(&session.instance, &context, &file) {
+                        match resolve_output(&session.instance, context, &file) {
                             Ok(path) => {
                                 if let Ok(metadata) = tokio::fs::metadata(&path).await
                                     && metadata.len() >= PLAYABLE_BYTES
@@ -700,34 +893,49 @@ impl AcquisitionOrchestrator {
                                 {
                                     session.playable.send_replace(Some(path));
                                     announced_playable = true;
+                                    tracing::info!(
+                                        acquisition = %session.id,
+                                        instance = session.instance.slug().as_str(),
+                                        candidate = scored.candidate.title.as_str(),
+                                        attempt,
+                                        elapsed_ms = session.started.elapsed().as_millis() as u64,
+                                        "the fast-start file is playable"
+                                    );
                                     self.announce(
                                         &self.progress_of_row(&current, current.priority),
                                     );
                                 }
                             }
                             Err(error) => {
-                                tracing::warn!(
-                                    acquisition = %session.id,
-                                    %error,
-                                    "a fast-start progressive path could not be resolved"
-                                );
-                                session.fail();
-                                return Ok(());
+                                provider.cancel_download(context, &token).await;
+                                return Ok(FastAttempt::Failed {
+                                    detail: format!(
+                                        "the progressive path could not be resolved: {error}"
+                                    ),
+                                    playable: announced_playable,
+                                });
                             }
                         }
                     }
                     if last_progress.elapsed() >= stall_timeout {
-                        provider.cancel_download(&context, &token).await;
-                        session.fail();
-                        return Ok(());
+                        provider.cancel_download(context, &token).await;
+                        return Ok(FastAttempt::Failed {
+                            detail: format!(
+                                "the download made no progress for {} s",
+                                stall_timeout.as_secs()
+                            ),
+                            playable: announced_playable,
+                        });
                     }
                 }
                 DownloadState::Complete(files) => {
                     let Some(first) = files.first() else {
-                        session.fail();
-                        return Ok(());
+                        return Ok(FastAttempt::Failed {
+                            detail: "the download completed without a file".to_owned(),
+                            playable: announced_playable,
+                        });
                     };
-                    let absolute = resolve_output(&session.instance, &context, first)?;
+                    let absolute = resolve_output(&session.instance, context, first)?;
                     let size = tokio::fs::metadata(&absolute)
                         .await
                         .map(|metadata| metadata.len())
@@ -741,8 +949,23 @@ impl AcquisitionOrchestrator {
                     };
                     session.playable.send_replace(Some(absolute));
                     if !announced_playable {
+                        tracing::info!(
+                            acquisition = %session.id,
+                            instance = session.instance.slug().as_str(),
+                            candidate = scored.candidate.title.as_str(),
+                            attempt,
+                            elapsed_ms = session.started.elapsed().as_millis() as u64,
+                            "the fast-start file is playable"
+                        );
                         self.announce(&self.progress_of_row(&current, current.priority));
                     }
+                    tracing::info!(
+                        acquisition = %session.id,
+                        instance = session.instance.slug().as_str(),
+                        bytes = size,
+                        elapsed_ms = session.started.elapsed().as_millis() as u64,
+                        "the fast-start download completed"
+                    );
                     session.growing.send_replace(false);
                     session.set_state(SessionState::Complete);
                     session.finish.send_replace(Some(FastStartFinish::Complete {
@@ -751,26 +974,27 @@ impl AcquisitionOrchestrator {
                         token: token.clone(),
                         tier: scored.tier,
                     }));
-                    return Ok(());
+                    return Ok(FastAttempt::Settled);
                 }
                 DownloadState::Failed(detail) => {
-                    tracing::warn!(
-                        acquisition = %session.id,
-                        instance = session.instance.slug().as_str(),
-                        detail = detail.as_str(),
-                        "the fast-start download failed"
-                    );
-                    provider.cancel_download(&context, &token).await;
-                    session.fail();
-                    return Ok(());
+                    provider.cancel_download(context, &token).await;
+                    return Ok(FastAttempt::Failed {
+                        detail,
+                        playable: announced_playable,
+                    });
                 }
             }
+            let wait = if announced_playable {
+                poll_interval
+            } else {
+                FAST_START_POLL
+            };
             tokio::select! {
-                () = tokio::time::sleep(poll_interval) => {}
+                () = tokio::time::sleep(wait) => {}
                 () = stop.notified() => {
-                    provider.cancel_download(&context, &token).await;
-                    session.fail();
-                    return Ok(());
+                    provider.cancel_download(context, &token).await;
+                    session.fail(None);
+                    return Ok(FastAttempt::Settled);
                 }
             }
         }
@@ -898,15 +1122,23 @@ impl AcquisitionOrchestrator {
                 return Ok(DownloadOutcome::Cancelled);
             }
         };
-        let Some(FastStartFinish::Complete {
-            file,
-            candidate,
-            token,
-            tier,
-        }) = finish
-        else {
-            self.fail_acquisition(row.id, reason, detail).await?;
-            return Ok(DownloadOutcome::Stopped);
+        let (file, candidate, token, tier) = match finish {
+            Some(FastStartFinish::Complete {
+                file,
+                candidate,
+                token,
+                tier,
+            }) => (file, candidate, token, tier),
+            Some(FastStartFinish::Failed(why)) => {
+                let detail = combined_detail(detail, why.as_deref());
+                self.fail_acquisition(row.id, reason, detail.as_deref())
+                    .await?;
+                return Ok(DownloadOutcome::Stopped);
+            }
+            None => {
+                self.fail_acquisition(row.id, reason, detail).await?;
+                return Ok(DownloadOutcome::Stopped);
+            }
         };
 
         let staging = self.staging_dir(row.id);
@@ -1079,6 +1311,28 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Joins why the lossless chain gave up with why the fast-start copy failed.
+///
+/// # Parameters
+///
+/// - `lossless`: what the lossless chain tried, when it recorded it.
+/// - `fast_start`: why the fast-start copy could not be had, when it says.
+///
+/// # Returns
+///
+/// The failure detail to record, or `None` when neither side said anything.
+fn combined_detail(lossless: Option<&str>, fast_start: Option<&str>) -> Option<String> {
+    match (lossless, fast_start) {
+        (Some(lossless), Some(fast_start)) => Some(format!(
+            "{}. The quick-start copy failed too. {fast_start}",
+            lossless.trim_end_matches('.')
+        )),
+        (Some(lossless), None) => Some(lossless.to_owned()),
+        (None, Some(fast_start)) => Some(format!("The quick-start copy failed. {fast_start}")),
+        (None, None) => None,
+    }
 }
 
 #[cfg(test)]

@@ -48,6 +48,29 @@ async fn place_download(env: &Env, name: &str) -> PathBuf {
         .unwrap()
 }
 
+/// The staging-relative marker [`held_config`] downloads wait for.
+const RELEASE_MARKER: &str = "release.marker";
+
+/// A backend whose downloads stay in flight until the test releases them.
+///
+/// A download completes only once [`release`] wrote the marker into its
+/// acquisition's staging folder, so a bulk download is still holding its slot
+/// when an interactive request arrives, however slow the machine is.
+fn held_config() -> serde_json::Value {
+    let mut server = config(one_candidate(), "normal", 0, "downloads", ".flac");
+    server["completeWhen"] = json!(RELEASE_MARKER);
+    server
+}
+
+/// Lets one acquisition's held download complete.
+async fn release(env: &Env, id: Uuid) {
+    let staging = env.orchestrator.staging_dir(id);
+    tokio::fs::create_dir_all(&staging).await.unwrap();
+    tokio::fs::write(staging.join(RELEASE_MARKER), b"")
+        .await
+        .unwrap();
+}
+
 /// Forgets every download the instance has in flight.
 ///
 /// This is what a backend restart looks like from the plugin's side: the token
@@ -323,7 +346,7 @@ async fn a_lost_download_token_restarts_the_search() {
 #[tokio::test]
 async fn an_interactive_request_preempts_a_bulk_download() {
     let env = Env::with_import_mode(
-        config(one_candidate(), "normal", 0, "downloads", ".flac"),
+        held_config(),
         InstanceLimits {
             max_concurrent: 1,
             ..InstanceLimits::default()
@@ -337,8 +360,7 @@ async fn an_interactive_request_preempts_a_bulk_download() {
     .await;
     place_download(&env, "01 - Hello Song.flac").await;
 
-    // A background run takes the instance's only download slot and sits in a
-    // long poll.
+    // A background run takes the instance's only download slot and holds it.
     let bulk_track = env.remote_track("Hello Song", "Hello Artist").await;
     let bulk_id = request(&env, bulk_track, Priority::Background).await.id;
     env.start();
@@ -356,9 +378,19 @@ async fn an_interactive_request_preempts_a_bulk_download() {
         AcquisitionState::Downloading
     );
 
-    // A play request needs the slot the background run holds.
+    // A play request needs the slot the background run holds; it can only
+    // start its download once the background run gave the slot up.
     let play_track = env.remote_track("Hello Song", "Hello Artist").await;
     let play_id = request(&env, play_track, Priority::Play).await.id;
+    let deadline = Instant::now() + crate::common::WAIT_TIMEOUT;
+    while env.downloads_started(INSTANCE).await < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "the play request never got the slot"
+        );
+        tokio::time::sleep(crate::common::WAIT_POLL_INTERVAL).await;
+    }
+    release(&env, play_id).await;
     env.wait_for_state(play_id, AcquisitionState::Completed)
         .await;
     // The preempted run is queued again and restarted by the scheduler, which
@@ -379,6 +411,7 @@ async fn an_interactive_request_preempts_a_bulk_download() {
 
     // The preempted acquisition is not lost: it downloads again and completes
     // too.
+    release(&env, bulk_id).await;
     env.wait_for_state(bulk_id, AcquisitionState::Completed)
         .await;
     assert!(logged(&env, bulk_id, "preempted by an interactive request").await);
@@ -648,10 +681,8 @@ async fn wait_for_either_attempt(env: &Env, ids: [Uuid; 2]) -> Uuid {
 /// again and the other bulk download would keep its slot for ever.
 #[tokio::test]
 async fn two_play_requests_preempt_two_different_bulk_downloads() {
-    let mut server = config(one_candidate(), "normal", 0, "downloads", ".flac");
-    server["downloadRunningPolls"] = json!(40);
     let env = Env::with_import_mode(
-        server,
+        held_config(),
         InstanceLimits {
             max_concurrent: 2,
             ..InstanceLimits::default()
@@ -681,25 +712,26 @@ async fn two_play_requests_preempt_two_different_bulk_downloads() {
 
     // Both bulk attempts are cancelled, each one costing one interruption: the
     // mark is what stops the second request from picking the first one again.
+    // Each victim's own ledger says so; the fixture's cancel counter is not
+    // used, since two cancellations at once can race on it.
     let deadline = Instant::now() + crate::common::WAIT_TIMEOUT;
-    while env.cancels_recorded(INSTANCE).await < 2 {
+    loop {
+        let first = logged(&env, first_id, "preempted by an interactive request").await;
+        let second = logged(&env, second_id, "preempted by an interactive request").await;
+        if first && second {
+            break;
+        }
         assert!(
             Instant::now() < deadline,
-            "only {} attempt(s) were cancelled for two preemptions",
-            env.cancels_recorded(INSTANCE).await
+            "both bulk downloads must be preempted, not the first one twice \
+             (first: {first}, second: {second})"
         );
         tokio::time::sleep(crate::common::WAIT_POLL_INTERVAL).await;
     }
-    assert!(
-        logged(&env, first_id, "preempted by an interactive request").await,
-        "the first bulk download was preempted"
-    );
-    assert!(
-        logged(&env, second_id, "preempted by an interactive request").await,
-        "the second bulk download was preempted too, instead of the first one again"
-    );
 
     // Both plays complete, so the preemption handed each of them a slot.
+    release(&env, first_play_id).await;
+    release(&env, second_play_id).await;
     env.wait_for_state(first_play_id, AcquisitionState::Completed)
         .await;
     env.wait_for_state(second_play_id, AcquisitionState::Completed)

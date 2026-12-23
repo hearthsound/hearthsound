@@ -21,10 +21,13 @@ use hearthsound_acquire::AcquireError;
 use hearthsound_acquire::orchestrator::{
     AcquireOutcome, AcquireRequest, AcquisitionOrchestrator, AlbumAcquireRequest,
 };
+use hearthsound_acquire::prewarm::PREWARM_MAX_TRACKS;
 use hearthsound_acquire::repo::{
     AcquisitionRow, LedgerQuery, LedgerWindow, active_for_tracks, latest_for_tracks,
 };
-use hearthsound_core::{EntityId, EntityKind, FailureReason, IdPrefix, Layer, Priority};
+use hearthsound_core::{
+    AcquisitionState, EntityId, EntityKind, FailureReason, IdPrefix, Layer, Priority,
+};
 use uuid::Uuid;
 
 use crate::auth::Call;
@@ -305,6 +308,75 @@ pub async fn hs_acquire(call: Call) -> Encoded {
         "acquisitions",
         Object::new().set("acquisition", Array::new(rows)),
     ))
+}
+
+/// Answers `hsPrewarm`: resolves the fast-start video of tracks a listener
+/// sees, so pressing play on one of them starts in under a second.
+///
+/// Only the first [`PREWARM_MAX_TRACKS`] ids are considered; each resolves
+/// through the catalog layer's redirects, and ids that name no track are
+/// skipped. The searches run in the background, and nothing is acquired: a
+/// track is only downloaded when it is played.
+///
+/// # Parameters
+///
+/// - `call`: the authenticated call. `id` may be repeated and names tracks;
+///   the request must carry `hearthsound=1`, and the account must hold
+///   `can_acquire`.
+///
+/// # Returns
+///
+/// An envelope carrying `prewarm.queued`, the number of searches started; it
+/// is 0 when fast start or prewarming is disabled, and for tracks that are
+/// stored, being acquired, cooling down or already resolved.
+///
+/// # Errors
+///
+/// Answers Subsonic error 70 when the request does not carry `hearthsound=1`,
+/// error 10 when it names no id, error 50 when the account may not acquire,
+/// and a generic error when a track cannot be read.
+pub async fn hs_prewarm(call: Call) -> Encoded {
+    if !call.vendor_enabled() {
+        return call.encode(Response::failed(SubsonicError::not_found()));
+    }
+    let ids = requested(&call);
+    if ids.is_empty() {
+        return call.encode(Response::failed(SubsonicError::missing_parameter("id")));
+    }
+    if !call.principal().can_acquire {
+        return call.encode(Response::failed(
+            SubsonicError::not_authorized().with_reason(FailureReason::PermissionDenied.as_str()),
+        ));
+    }
+    let state = call.state();
+    let Some(orchestrator) = state.acquisitions() else {
+        tracing::error!("the /rest surface has no acquisition layer to prewarm with");
+        return call.encode(Response::failed(SubsonicError::generic()));
+    };
+    let mut tracks = Vec::new();
+    for raw in ids.iter().take(PREWARM_MAX_TRACKS) {
+        let Ok(id) = EntityId::parse(raw) else {
+            continue;
+        };
+        if id.kind() != IdPrefix::Track {
+            continue;
+        }
+        match state.catalog().canonical(EntityKind::Track, id).await {
+            Ok(Some(track)) => tracks.push(track),
+            Ok(None) => {}
+            Err(error) => return call.encode(Response::failed(catalog::failure(&error))),
+        }
+    }
+    match orchestrator.prewarm(&tracks).await {
+        Ok(queued) => call.encode(Response::ok().member(
+            "prewarm",
+            Object::new().set("queued", i64::try_from(queued).unwrap_or(i64::MAX)),
+        )),
+        Err(error) => {
+            tracing::warn!(%error, "a prewarm request could not read its tracks");
+            call.encode(Response::failed(SubsonicError::generic()))
+        }
+    }
 }
 
 /// Reads the `priority` parameter.
@@ -591,6 +663,9 @@ fn acquisition_row(
 
     if let Some(reason) = row.failure_reason {
         object = object.set("failureReason", reason.as_str());
+    }
+    if let (AcquisitionState::Failed, Some(detail)) = (row.state, row.error_detail.as_deref()) {
+        object = object.set("failureDetail", detail);
     }
     if let Some(reason) = row.park_reason {
         object = object.set("awaitingSource", true);

@@ -91,7 +91,7 @@ async fn a_file_far_off_the_catalog_duration_fails_verification() {
     assert!(
         row.error_detail
             .as_deref()
-            .is_some_and(|detail| detail.contains("from the track's")),
+            .is_some_and(|detail| detail.starts_with("The copy found runs 0:30, but the song runs")),
         "{:?}",
         row.error_detail
     );

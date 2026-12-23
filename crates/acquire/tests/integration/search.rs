@@ -83,6 +83,11 @@ async fn a_search_that_finds_nothing_fails_the_acquisition_into_cooldown() {
     let row = env.wait_for_terminal(id).await;
     assert_eq!(row.state, AcquisitionState::Failed);
     assert_eq!(row.failure_reason, Some(FailureReason::NoCandidates));
+    assert_eq!(
+        row.error_detail.as_deref(),
+        Some("Searched Acquisition fixture: found nothing."),
+        "the failure says where the server looked"
+    );
     assert_eq!(env.searches_started(INSTANCE).await, 1);
 
     let log = env.log(id).await;
@@ -139,6 +144,33 @@ async fn a_search_that_finds_nothing_fails_the_acquisition_into_cooldown() {
 }
 
 #[tokio::test]
+async fn a_rejected_result_is_named_in_the_failure() {
+    let mut other = candidate("cand-1", "flac", Some(900));
+    other["title"] = json!("Goodbye Tune");
+    other["path"] = json!("Other Band/Goodbye Tune album/01 - Goodbye Tune.flac");
+    other["files"][0]["name"] = json!("01 - Goodbye Tune.flac");
+    let env = Env::new(
+        config(json!([other]), "normal", 0, "downloads", ".flac"),
+        InstanceLimits::default(),
+        &[],
+    )
+    .await;
+    let track = env.remote_track("Hello Song", "Hello Artist").await;
+    let id = request(&env, track, Priority::Play).await;
+
+    env.start();
+    let row = env.wait_for_terminal(id).await;
+    assert_eq!(row.failure_reason, Some(FailureReason::NoCandidates));
+    let detail = row.error_detail.unwrap_or_default();
+    assert!(
+        detail.starts_with(
+            "Searched Acquisition fixture: found 1, none close enough (closest: \"Goodbye Tune\", "
+        ) && detail.ends_with("% alike)."),
+        "{detail}"
+    );
+}
+
+#[tokio::test]
 async fn candidates_below_the_profile_fail_as_no_acceptable_quality() {
     let env = Env::new(
         config(
@@ -159,6 +191,13 @@ async fn candidates_below_the_profile_fail_as_no_acceptable_quality() {
     let row = env.wait_for_terminal(id).await;
     assert_eq!(row.state, AcquisitionState::Failed);
     assert_eq!(row.failure_reason, Some(FailureReason::NoAcceptableQuality));
+    assert_eq!(
+        row.error_detail.as_deref(),
+        Some(
+            "Searched Acquisition fixture: found 1, but the best match, \"Hello Song\", was \
+             ruled out by the quality profile or an earlier failed copy."
+        )
+    );
     assert_eq!(
         env.track(track).await.availability,
         Availability::Unavailable
@@ -340,4 +379,19 @@ async fn the_global_concurrency_bound_serves_the_most_urgent_acquisition_first()
         Some(FailureReason::NoCandidates)
     );
     assert_eq!(env.searches_started(INSTANCE).await, 2);
+}
+
+#[tokio::test]
+async fn a_candidate_every_poll_repeats_is_selected_once() {
+    // A backend that answers each poll with everything it has found so far
+    // reports the same candidate on every poll.
+    let mut settings = config(one_candidate(), "normal", 3, "downloads", ".flac");
+    settings["cumulativeSearch"] = json!(true);
+    let env = Env::new(settings, InstanceLimits::default(), &[]).await;
+    let track = env.remote_track("Hello Song", "Hello Artist").await;
+    let id = request(&env, track, Priority::Queue).await;
+
+    env.start();
+    let message = wait_for_search_result(&env, id).await;
+    assert!(message.contains("selected 1 candidate"), "{message}");
 }
