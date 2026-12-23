@@ -34,14 +34,16 @@ const WORKSPACE_TARGET: &str = "hearthsound";
 /// subscriber is already set for this process.
 pub fn init(log: &LogConfig) -> anyhow::Result<()> {
     let filter = filter(log);
-    // The two formats build different subscriber types, so each is installed
-    // from its own arm rather than from a value both could hold.
+    // The formatting layer sits on a bare registry: a `fmt()` subscriber
+    // carries its own INFO ceiling, which would drop `debug` and `trace`
+    // records before `filter` could admit them. The two formats build
+    // different layer types, so each is installed from its own arm rather than
+    // from a value both could hold.
+    let registry = tracing_subscriber::registry().with(filter);
     let installed = match log.format {
-        LogFormat::Text => tracing_subscriber::fmt().finish().with(filter).try_init(),
-        LogFormat::Json => tracing_subscriber::fmt()
-            .json()
-            .finish()
-            .with(filter)
+        LogFormat::Text => registry.with(tracing_subscriber::fmt::layer()).try_init(),
+        LogFormat::Json => registry
+            .with(tracing_subscriber::fmt::layer().json())
             .try_init(),
     };
     installed.map_err(|error| anyhow::anyhow!("could not install the log subscriber: {error}"))
