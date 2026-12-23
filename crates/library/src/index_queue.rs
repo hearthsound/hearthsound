@@ -558,12 +558,16 @@ pub async fn library_candidates(
             .fetch_all(&mut *conn)
             .await?
         }
+        // The file-holding albums and artists are computed once as
+        // uncorrelated sets: a correlated EXISTS made SQLite scan every
+        // library media file once per album or artist, which took tens of
+        // seconds on a library of a few thousand albums.
         EntityKind::Album => {
             sqlx::query_scalar(
                 "SELECT a.id FROM albums a \
                   WHERE (a.deep_indexed_at IS NULL OR a.deep_indexed_at < ?) AND ( \
-                      EXISTS (SELECT 1 FROM tracks t JOIN media_files mf ON mf.track_id = t.id \
-                               WHERE t.album_id = a.id AND mf.storage IN ('folder', 'library')) \
+                      a.id IN (SELECT t.album_id FROM media_files mf JOIN tracks t ON t.id = mf.track_id \
+                                WHERE mf.storage IN ('folder', 'library')) \
                       OR EXISTS (SELECT 1 FROM user_library ul WHERE ul.entity_kind = 'album' \
                                   AND ul.entity_id = a.id) \
                       OR EXISTS (SELECT 1 FROM user_feedback uf WHERE uf.entity_kind = 'album' \
@@ -579,13 +583,13 @@ pub async fn library_candidates(
             sqlx::query_scalar(
                 "SELECT ar.id FROM artists ar \
                   WHERE (ar.deep_indexed_at IS NULL OR ar.deep_indexed_at < ?) AND ( \
-                      EXISTS (SELECT 1 FROM album_artists aa JOIN tracks t ON t.album_id = aa.album_id \
-                               JOIN media_files mf ON mf.track_id = t.id \
-                               WHERE aa.artist_id = ar.id AND mf.storage IN ('folder', 'library')) \
-                      OR EXISTS (SELECT 1 FROM track_artists ta JOIN tracks t ON t.id = ta.track_id \
-                                  JOIN media_files mf ON mf.track_id = t.id \
-                                  WHERE ta.artist_id = ar.id AND ta.role = 'main' \
-                                    AND mf.storage IN ('folder', 'library')) \
+                      ar.id IN (SELECT aa.artist_id FROM media_files mf \
+                                 JOIN tracks t ON t.id = mf.track_id \
+                                 JOIN album_artists aa ON aa.album_id = t.album_id \
+                                 WHERE mf.storage IN ('folder', 'library')) \
+                      OR ar.id IN (SELECT ta.artist_id FROM media_files mf \
+                                    JOIN track_artists ta ON ta.track_id = mf.track_id \
+                                    WHERE ta.role = 'main' AND mf.storage IN ('folder', 'library')) \
                       OR EXISTS (SELECT 1 FROM user_library ul WHERE ul.entity_kind = 'artist' \
                                   AND ul.entity_id = ar.id) \
                       OR EXISTS (SELECT 1 FROM user_feedback uf WHERE uf.entity_kind = 'artist' \

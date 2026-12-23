@@ -147,6 +147,84 @@ async fn a_library_track_queues_its_album_first() {
     );
 }
 
+/// The sweep picks the albums and artists that hold a library file, and leaves
+/// out the ones whose only file is a cached download or that have no file.
+#[tokio::test]
+async fn the_sweep_selects_what_the_library_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = migrated(dir.path()).await;
+    let library = LibraryRepository::new(&db);
+    let music = dir.path().join("music");
+    std::fs::create_dir(&music).unwrap();
+    let folder = library.add_library_folder(&music, None).await.unwrap();
+
+    // (album, artist, where its one track's file is stored)
+    let mut albums = Vec::new();
+    for (title, artist, storage) in [
+        ("Held", "Keeper", Some("folder")),
+        ("Cached", "Passerby", Some("cache")),
+        ("Bare", "Nobody", None),
+    ] {
+        let album = library
+            .upsert_album(
+                &AlbumInput::new(title),
+                &[ArtistCredit::new(artist, "main")],
+            )
+            .await
+            .unwrap();
+        let track = library
+            .insert_track(
+                &TrackInput {
+                    album_id: Some(album),
+                    ..TrackInput::new(title, Availability::Local)
+                },
+                &[ArtistCredit::new(artist, "main")],
+                &[],
+            )
+            .await
+            .unwrap();
+        if let Some(storage) = storage {
+            sqlx::query(
+                "INSERT INTO media_files (id, track_id, storage, folder_id, rel_path, size, \
+                                          mtime_ms, added_at) \
+                 VALUES (?, ?, ?, ?, ?, 1, 0, 0)",
+            )
+            .bind(Uuid::now_v7().as_bytes().as_slice())
+            .bind(track.uuid().as_bytes().as_slice())
+            .bind(storage)
+            .bind((storage == "folder").then(|| folder.id.as_bytes().to_vec()))
+            .bind(format!("{title}.flac"))
+            .execute(db.writer())
+            .await
+            .unwrap();
+        }
+        albums.push(album.uuid());
+    }
+    let artist = |name: &'static str| {
+        let db = &db;
+        async move {
+            let id: Vec<u8> = sqlx::query_scalar("SELECT id FROM artists WHERE name = ?")
+                .bind(name)
+                .fetch_one(db.readers())
+                .await
+                .unwrap();
+            Uuid::from_slice(&id).unwrap()
+        }
+    };
+
+    let mut connection = db.readers().acquire().await.unwrap();
+    let swept_albums =
+        index_queue::library_candidates(&mut connection, EntityKind::Album, i64::MAX, 50)
+            .await
+            .unwrap();
+    assert_eq!(swept_albums, [albums[0]]);
+    let swept_artists =
+        index_queue::library_candidates(&mut connection, EntityKind::Artist, i64::MAX, 50)
+            .await
+            .unwrap();
+    assert_eq!(swept_artists, [artist("Keeper").await]);
+}
+
 /// Reads one queue row's priority and depth.
 async fn queued(conn: &mut sqlx::SqliteConnection, kind: EntityKind, entity: Uuid) -> (i64, Depth) {
     let (priority, depth): (i64, String) = sqlx::query_as(

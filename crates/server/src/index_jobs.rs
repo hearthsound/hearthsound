@@ -70,16 +70,29 @@ impl JobHandler for IndexSweepJobHandler {
         let cutoff = unix_millis() - refresh_days * 86_400_000;
         let mut queued = 0usize;
         for kind in [EntityKind::Track, EntityKind::Album, EntityKind::Artist] {
+            // The candidates are read on a reader connection: the single
+            // writer is only taken for the short enqueue writes, so the sweep
+            // never holds back the server's other writes.
+            let candidates = {
+                let mut connection = self
+                    .database
+                    .readers()
+                    .acquire()
+                    .await
+                    .map_err(|error| JobError::new(error.to_string()))?;
+                index_queue::library_candidates(&mut connection, kind, cutoff, SWEEP_BATCH)
+                    .await
+                    .map_err(|error| JobError::new(error.to_string()))?
+            };
+            if candidates.is_empty() {
+                continue;
+            }
             let mut connection = self
                 .database
                 .writer()
                 .acquire()
                 .await
                 .map_err(|error| JobError::new(error.to_string()))?;
-            let candidates =
-                index_queue::library_candidates(&mut connection, kind, cutoff, SWEEP_BATCH)
-                    .await
-                    .map_err(|error| JobError::new(error.to_string()))?;
             for entity in candidates {
                 index_queue::enqueue(
                     &mut connection,
