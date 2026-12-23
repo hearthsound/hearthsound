@@ -13,8 +13,8 @@ use std::sync::Arc;
 
 use hearthsound_config::{SettingSources, SettingsRegistry, SettingsStore};
 use hearthsound_core::providers::{
-    AcquisitionContext, AcquisitionProvider, AcquisitionQuery, DownloadState, SearchState,
-    WantedTrack,
+    AcquisitionContext, AcquisitionProvider, AcquisitionQuery, DownloadState, OutputFile,
+    SearchState, WantedTrack,
 };
 use hearthsound_core::{Granularity, ImportMode, ProviderError, Slug, new_uuid_v7};
 use hearthsound_db::{Database, MIGRATOR};
@@ -282,7 +282,7 @@ async fn searches_and_downloads_into_an_import_root() {
             .await
             .unwrap()
         {
-            DownloadState::Running(progress) => running.push(progress.bytes),
+            DownloadState::Running { progress, .. } => running.push(progress.bytes),
             other => {
                 complete = Some(other);
                 break;
@@ -320,7 +320,10 @@ async fn lists_the_staging_root_of_the_call() {
             .poll_download(&context, &download)
             .await
             .unwrap();
-        if !matches!(state, DownloadState::Queued(_) | DownloadState::Running(_)) {
+        if !matches!(
+            state,
+            DownloadState::Queued(_) | DownloadState::Running { .. }
+        ) {
             break;
         }
     }
@@ -402,7 +405,7 @@ async fn reports_a_stalled_download() {
             .poll_download(&context, &download)
             .await
             .unwrap();
-        let DownloadState::Running(progress) = state else {
+        let DownloadState::Running { progress, .. } = state else {
             panic!("a stalled download must keep running, got {state:?}");
         };
         bytes.push(progress.bytes);
@@ -412,6 +415,44 @@ async fn reports_a_stalled_download() {
         [0, 0, 0, 0, 0],
         "a stalled download makes no progress"
     );
+}
+
+#[tokio::test]
+async fn reports_a_progressive_file_while_running() {
+    let fixture = fixture(
+        r#"{ "progressive": true, "downloadQueuedPolls": 0, "downloadRunningPolls": 3, "progressiveFile": "a/b.webm", "outputRoot": "staging" }"#,
+        false,
+    )
+    .await;
+    let context = context(&fixture.staging);
+
+    let download = fixture
+        .provider
+        .start_download(&context, "cand-1", &[0])
+        .await
+        .unwrap();
+    let state = fixture
+        .provider
+        .poll_download(&context, &download)
+        .await
+        .unwrap();
+    let DownloadState::Running {
+        progressive_file, ..
+    } = state
+    else {
+        panic!("the download should be running, got {state:?}");
+    };
+    assert_eq!(
+        progressive_file,
+        Some(OutputFile {
+            root: "staging".to_owned(),
+            path: "a/b.webm".to_owned(),
+            track_index: None,
+        })
+    );
+
+    let capabilities = fixture.provider.get_capabilities(&context).await.unwrap();
+    assert!(capabilities.progressive);
 }
 
 #[tokio::test]

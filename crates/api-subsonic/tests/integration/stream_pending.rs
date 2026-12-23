@@ -9,6 +9,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -20,6 +21,7 @@ use axum::http::{HeaderName, Method, Request, StatusCode, header};
 use axum::response::Response;
 use futures_util::StreamExt;
 use hearthsound_acquire::AcquireError;
+use hearthsound_acquire::fast_start::FastStartLease;
 use hearthsound_acquire::orchestrator::{AcquisitionHandle, AcquisitionProgress};
 use hearthsound_api_subsonic::{PendingOutcome, PendingSource};
 use hearthsound_config::{SettingValue, keys};
@@ -30,6 +32,7 @@ use hearthsound_db::Database;
 use hearthsound_library::{
     AlbumInput, ArtistCredit, LibraryRepository, ScannedMediaFile, TrackInput,
 };
+use hearthsound_media::handoff::HandoffSignal;
 use hearthsound_test_support::audio::{AudioFixture, AudioFormat};
 use tokio::sync::watch;
 use tower::ServiceExt;
@@ -73,6 +76,8 @@ enum Script {
     CoolingDown,
     /// The acquisition layer refuses the request for `reason`.
     Denied(FailureReason),
+    /// An acquisition whose fast-start file is already playable.
+    FastStart,
 }
 
 /// The library write a completing acquisition performs.
@@ -155,12 +160,24 @@ impl Importer {
     }
 }
 
+/// The lease data a fast-start script answers with.
+struct FastStartParts {
+    /// The playable fast-start file.
+    path: PathBuf,
+    /// The file's growth signal.
+    growing: watch::Receiver<bool>,
+    /// The handoff signal.
+    handoff: watch::Receiver<HandoffSignal>,
+}
+
 /// A scripted acquisition layer for the pending-stream tests.
 struct FakeSource {
     /// What a request returns.
     script: Script,
     /// How many requests the stream service made.
     calls: AtomicUsize,
+    /// The fast-start lease parts, when the script has one.
+    fast_start: Option<FastStartParts>,
 }
 
 impl FakeSource {
@@ -169,6 +186,21 @@ impl FakeSource {
         Arc::new(FakeSource {
             script,
             calls: AtomicUsize::new(0),
+            fast_start: None,
+        })
+    }
+
+    /// Builds a source that also answers with a fast-start lease.
+    ///
+    /// # Parameters
+    ///
+    /// - `script`: what a request returns.
+    /// - `parts`: the fast-start file and its signals.
+    fn with_fast_start(script: Script, parts: FastStartParts) -> Arc<FakeSource> {
+        Arc::new(FakeSource {
+            script,
+            calls: AtomicUsize::new(0),
+            fast_start: Some(parts),
         })
     }
 
@@ -250,6 +282,32 @@ impl PendingSource for FakeSource {
                 });
                 PendingOutcome::Pending(handle)
             }
+            Script::FastStart => {
+                let mut initial = progress(track, AcquisitionState::Downloading, None);
+                initial.fast_start = true;
+                let (sender, receiver) = watch::channel(initial.clone());
+                let handle = AcquisitionHandle {
+                    id: initial.acquisition_id,
+                    track_id: Some(track),
+                    priority: Priority::Play,
+                    progress: receiver,
+                };
+                tokio::spawn(async move {
+                    let _hold = sender;
+                    std::future::pending::<()>().await;
+                });
+                PendingOutcome::Pending(handle)
+            }
+        })
+    }
+
+    fn fast_start(&self, _acquisition: Uuid) -> Option<FastStartLease> {
+        self.fast_start.as_ref().map(|parts| {
+            FastStartLease::detached(
+                parts.path.clone(),
+                parts.growing.clone(),
+                parts.handoff.clone(),
+            )
         })
     }
 }
@@ -271,6 +329,7 @@ fn progress(
         failure_reason: None,
         awaiting_source: false,
         park_reason: None,
+        fast_start: false,
         file,
         requested_by: None,
     }
@@ -354,6 +413,26 @@ fn header_of(response: &Response, name: HeaderName) -> String {
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default()
         .to_owned()
+}
+
+/// Decodes encoded audio bytes to 44.1 kHz stereo f32 frames.
+async fn decoded_frames(dir: &Path, name: &str, bytes: &[u8]) -> usize {
+    let path = dir.join(name);
+    std::fs::write(&path, bytes).unwrap();
+    let output = tokio::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-v", "error", "-i"])
+        .arg(&path)
+        .args(["-f", "f32le", "-ar", "44100", "-ac", "2", "pipe:1"])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .expect("ffmpeg decodes");
+    assert!(
+        output.status.success(),
+        "ffmpeg failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.stdout.len() / 8
 }
 
 /// Sets a pending-stream setting to a short value for a test.
@@ -649,4 +728,135 @@ async fn hold_answers_a_completed_acquisition_without_a_file_with_404() {
     .await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
     assert!(collect(response).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_fast_start_snapshot_serves_the_progressive_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let fast = fixture_file(dir.path(), "fast.flac", 1.0).await;
+    let (_growing_tx, growing_rx) = watch::channel(false);
+    let (_handoff_tx, handoff_rx) = watch::channel(HandoffSignal::Pending);
+    let source = FakeSource::with_fast_start(
+        Script::FastStart,
+        FastStartParts {
+            path: fast,
+            growing: growing_rx,
+            handoff: handoff_rx,
+        },
+    );
+    let fixture = Fixture::with_pending(source).await;
+    let track = pending_track(&fixture).await;
+    let app = fixture.app();
+
+    let response = start(
+        &app,
+        &format!(
+            "/rest/stream?id={track}&format=mp3&apiKey={}",
+            fixture.api_key
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(header_of(&response, header::CONTENT_TYPE), "audio/mpeg");
+    assert_eq!(header_of(&response, header::ACCEPT_RANGES), "none");
+    let bytes = collect(response).await;
+    let frames = decoded_frames(dir.path(), "served.mp3", &bytes).await;
+    assert!(
+        (frames as i64 - 44_100).abs() <= 4_410,
+        "served {frames} frames from a one-second fast-start file"
+    );
+}
+
+#[tokio::test]
+async fn a_raw_request_does_not_use_the_fast_start_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let fast = fixture_file(dir.path(), "fast.flac", 1.0).await;
+    let (_growing_tx, growing_rx) = watch::channel(false);
+    let (_handoff_tx, handoff_rx) = watch::channel(HandoffSignal::Pending);
+    let source = FakeSource::with_fast_start(
+        Script::FastStart,
+        FastStartParts {
+            path: fast,
+            growing: growing_rx,
+            handoff: handoff_rx,
+        },
+    );
+    let fixture = Fixture::with_pending(source).await;
+    let track = pending_track(&fixture).await;
+    let app = fixture.app();
+    set_max_wait(&fixture, 1).await;
+
+    let started = Instant::now();
+    let response = start(
+        &app,
+        &format!(
+            "/rest/stream?id={track}&format=raw&apiKey={}",
+            fixture.api_key
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the raw request did not wait out its bound"
+    );
+    assert!(collect(response).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_client_handoff_ignores_the_servers_switch() {
+    let dir = tempfile::tempdir().unwrap();
+    let fast = fixture_file(dir.path(), "fast.flac", 1.0).await;
+    let other = fixture_file(dir.path(), "other.flac", 2.0).await;
+    let (_growing_tx, growing_rx) = watch::channel(false);
+    let (handoff_tx, handoff_rx) = watch::channel(HandoffSignal::Pending);
+    let source = FakeSource::with_fast_start(
+        Script::FastStart,
+        FastStartParts {
+            path: fast,
+            growing: growing_rx,
+            handoff: handoff_rx,
+        },
+    );
+    let fixture = Fixture::with_pending(source).await;
+    let track = pending_track(&fixture).await;
+    let app = fixture.app();
+
+    let control = start(
+        &app,
+        &format!(
+            "/rest/stream?id={track}&format=mp3&apiKey={}",
+            fixture.api_key
+        ),
+    )
+    .await;
+    assert_eq!(control.status(), StatusCode::OK);
+    let control_bytes = collect(control).await;
+    let control_frames = decoded_frames(dir.path(), "control.mp3", &control_bytes).await;
+
+    handoff_tx
+        .send(HandoffSignal::Switch {
+            path: other,
+            offset_ms: 0,
+        })
+        .unwrap();
+    let client = start(
+        &app,
+        &format!(
+            "/rest/stream?id={track}&format=mp3&hearthsound=1&hsHandoff=client&apiKey={}",
+            fixture.api_key
+        ),
+    )
+    .await;
+    assert_eq!(client.status(), StatusCode::OK);
+    let client_bytes = collect(client).await;
+    let client_frames = decoded_frames(dir.path(), "client.mp3", &client_bytes).await;
+    assert!(
+        client_frames.abs_diff(control_frames) <= 100,
+        "client handoff produced {client_frames} frames against {control_frames} control frames"
+    );
+    assert!(
+        (client_frames as i64 - 44_100).abs() <= 4_410,
+        "client handoff switched to the two-second lossless file: {client_frames} frames"
+    );
 }

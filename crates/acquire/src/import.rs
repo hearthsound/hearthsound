@@ -1145,6 +1145,13 @@ impl AcquisitionOrchestrator {
         progress.file = Some(imported.destination.clone());
         self.announce(&progress);
         self.publish_availability(track_id, imported.availability, imported.tier);
+        self.fast_start_imported(
+            acquisition_id,
+            track_id,
+            &imported.destination,
+            imported.tier,
+        )
+        .await;
         self.events()
             .publish(ServerEvent::LibraryChanged(LibraryChanged {
                 entity_kind: EntityKind::Track,

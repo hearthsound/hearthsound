@@ -22,7 +22,7 @@ use hearthsound_core::{EntityId, IdPrefix};
 use hearthsound_media::TranscodeFormat;
 
 use crate::auth::BinaryCall;
-use crate::stream::{StreamFormat, StreamRequest};
+use crate::stream::{FastStartMode, StreamFormat, StreamRequest};
 
 /// Answers `stream`: the track's audio bytes.
 ///
@@ -58,6 +58,16 @@ pub async fn stream(call: BinaryCall) -> Response {
         Ok(offset) => offset,
         Err(()) => return StatusCode::BAD_REQUEST.into_response(),
     };
+    let fast_start = if call.params().vendor_enabled()
+        && call
+            .get("hsHandoff")
+            .map(str::trim)
+            .is_some_and(|value| value.eq_ignore_ascii_case("client"))
+    {
+        FastStartMode::Client
+    } else {
+        FastStartMode::Server
+    };
     let request = StreamRequest {
         id: id.to_owned(),
         user_id: call.principal().user_id.uuid(),
@@ -69,6 +79,7 @@ pub async fn stream(call: BinaryCall) -> Response {
         offset,
         max_channels: None,
         can_acquire: call.principal().can_acquire,
+        fast_start,
     };
     match call.state().stream().serve(&request).await {
         Ok(response) => {

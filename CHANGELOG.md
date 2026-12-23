@@ -7,7 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.2.0] - 2026-12-22
+## [0.3.0] - 2026-12-22
+
+Fast-start playback: songs that are still downloading start playing straight away, then switch seamlessly to the lossless file when it is ready.
+
+### Added
+
+- A song you play that is not stored yet starts from a progressive fast-start download as soon as it is playable, while the lossless download keeps running; it hands off to the lossless file at the aligned position with a 30 ms crossfade.
+- If the lossless download will not finish before the fast-start file ends, or its candidates all fail, the fast-start file is kept and imported instead; the freed download slot goes to the next queued song.
+- Subsonic streams of a downloading song wait for the fast-start file, then follow it and switch to the lossless file server-side; a client can ask to perform the handoff itself with `hsHandoff=client`.
+- Fast-start settings: `acquisition.fast_start.enabled`, `acquisition.fast_start.instance`, `acquisition.fast_start.when` (`always` or `if_eta_exceeds`) and `acquisition.fast_start.eta_threshold_secs`.
+- The web client starts the progressive stream immediately and crossfades to the lossless file when the server reports it is ready; Admin > Settings names the fast-start options.
+- Plugin API 0.6.0 lets acquisition plugins declare progressive downloads and report the growing file's path in download progress; the yt-dlp plugin 0.3.0 uses it. Plugins built for API 0.5.0 and 0.4.0 still load.
+
+### Changed
+
+- The player reports the quality tier and alignment offset of a replacement file through `track.upgraded`, so listening position stays continuous across the handoff.
+
+## [0.1.7] - 2026-12-21
 
 Scheduled playlist updates: every connected service refreshes its generated playlists on the listener's own schedule, and missing tracks are acquired in the background.
 

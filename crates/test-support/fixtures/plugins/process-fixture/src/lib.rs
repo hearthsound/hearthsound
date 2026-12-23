@@ -262,6 +262,7 @@ impl acquisition::Guest for ProcessFixture {
                 bytes: 0,
                 total_bytes: None,
                 speed_bps: None,
+                progressive_file: None,
             })),
             process::ProcessState::Exited(0) => match files::stat("staging", &record.path) {
                 Some(stat) if !stat.is_dir => Ok(DownloadState::Complete(vec![OutputFile {

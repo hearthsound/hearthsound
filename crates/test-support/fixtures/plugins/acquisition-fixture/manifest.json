@@ -9,7 +9,7 @@
   ],
   "license": "MIT OR Apache-2.0",
   "homepage": "https://github.com/hearthsound/hearthsound",
-  "api": "hearthsound:plugin@0.5.0",
+  "api": "hearthsound:plugin@0.6.0",
   "provides": [
     "acquisition"
   ],
@@ -65,6 +65,14 @@
             "type": "string",
             "title": "Output file suffix"
           },
+          "progressiveFile": {
+            "type": "string",
+            "title": "Progressive file"
+          },
+          "completeWhen": {
+            "type": "string",
+            "title": "Completion marker"
+          },
           "scenario": {
             "type": "string",
             "title": "Scenario",
@@ -116,6 +124,14 @@
           {
             "type": "Control",
             "scope": "#/properties/matchSuffix"
+          },
+          {
+            "type": "Control",
+            "scope": "#/properties/progressiveFile"
+          },
+          {
+            "type": "Control",
+            "scope": "#/properties/completeWhen"
           },
           {
             "type": "Control",

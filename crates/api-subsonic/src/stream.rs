@@ -74,7 +74,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use axum::body::Body;
@@ -83,6 +83,7 @@ use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use futures_util::{StreamExt, TryStream, TryStreamExt, stream};
 use hearthsound_acquire::AcquireError;
+use hearthsound_acquire::fast_start::FastStartLease;
 use hearthsound_acquire::orchestrator::{
     AcquireOutcome, AcquireRequest, AcquisitionHandle, AcquisitionOrchestrator, AcquisitionProgress,
 };
@@ -93,6 +94,7 @@ use hearthsound_core::{EntityId, FailureReason, IdPrefix, Priority};
 use hearthsound_db::Database;
 use hearthsound_library::query::{self, PreferredFile};
 use hearthsound_library::{LibraryError, MediaFile, StorageRoots, tracks};
+use hearthsound_media::handoff::HandoffRequest;
 use hearthsound_media::{FfmpegRunner, MediaError, TranscodeFormat, TranscodeRequest};
 use tower_http::services::ServeFile;
 use uuid::Uuid;
@@ -132,6 +134,20 @@ pub struct StreamRequest {
     /// pending stream starts an acquisition on the requester's behalf; the
     /// service answers `403` rather than searching for a user who may not.
     pub can_acquire: bool,
+    /// How a held stream may start from a progressive fast-start file.
+    pub fast_start: FastStartMode,
+}
+
+/// How a held stream may start from a progressive fast-start file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FastStartMode {
+    /// Never serve a fast-start file; wait for the stored file.
+    Off,
+    /// Serve the fast-start file and let the server switch to lossless.
+    Server,
+    /// Serve the fast-start file; the client asks for the lossless stream
+    /// itself when it wants to hand off.
+    Client,
 }
 
 /// What the `format` parameter asked for.
@@ -675,6 +691,77 @@ impl StreamService {
         handle: AcquisitionHandle,
     ) -> Result<Response, StreamError> {
         let max_wait = pending_max_wait(&self.settings.current());
+        let fast_start_eligible = request.fast_start != FastStartMode::Off
+            && request.format != StreamFormat::Raw
+            && request.offset.is_none();
+        if !fast_start_eligible {
+            return self
+                .serve_held_settled(request, track, handle, max_wait)
+                .await;
+        }
+        let started = Instant::now();
+        let settled = handle.clone();
+        match tokio::time::timeout(max_wait, handle.wait_until_playable()).await {
+            Ok(Ok(progress)) if progress.awaiting_source => {
+                tracing::debug!(
+                    track = %track,
+                    acquisition = %progress.acquisition_id,
+                    park_reason = progress.park_reason.map(|reason| reason.as_str()),
+                    "a held stream's acquisition parked for a source"
+                );
+                Err(StreamError::Unavailable {
+                    retry_after_secs: RETRY_AFTER_SECS,
+                })
+            }
+            Ok(Ok(progress)) if !progress.is_terminal() && progress.fast_start => {
+                let lease = self
+                    .pending
+                    .as_ref()
+                    .and_then(|source| source.fast_start(progress.acquisition_id));
+                match lease {
+                    Some(lease) => self.serve_fast_start(request, track, lease).await,
+                    None => {
+                        let remaining = max_wait.saturating_sub(started.elapsed());
+                        self.serve_held_settled(request, track, settled, remaining)
+                            .await
+                    }
+                }
+            }
+            Ok(outcome) => self.serve_held_outcome(request, track, outcome).await,
+            Err(_) => {
+                tracing::debug!(
+                    track = %track,
+                    waited = ?max_wait,
+                    "a held stream waited out its acquisition"
+                );
+                Err(StreamError::Unavailable {
+                    retry_after_secs: RETRY_AFTER_SECS,
+                })
+            }
+        }
+    }
+
+    /// Waits for a held acquisition to settle and serves its outcome.
+    ///
+    /// # Parameters
+    ///
+    /// - `request`: the request being answered.
+    /// - `track`: the track being acquired.
+    /// - `handle`: the acquisition to watch.
+    /// - `max_wait`: how long to wait.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`StreamService::serve_held_outcome`], and
+    /// [`StreamError::Unavailable`] when the wait elapses or the acquisition
+    /// parks for a source.
+    async fn serve_held_settled(
+        &self,
+        request: &StreamRequest,
+        track: EntityId,
+        handle: AcquisitionHandle,
+        max_wait: Duration,
+    ) -> Result<Response, StreamError> {
         match tokio::time::timeout(max_wait, handle.wait_until_settled()).await {
             Ok(Ok(progress)) if progress.awaiting_source => {
                 tracing::debug!(
@@ -699,6 +786,77 @@ impl StreamService {
                 })
             }
         }
+    }
+
+    /// Serves a held stream from a progressive fast-start file.
+    ///
+    /// The response carries no validators and no ranges, like a transcode. In
+    /// [`FastStartMode::Server`] the stream switches to the lossless file when
+    /// the acquisition aligns it; in [`FastStartMode::Client`] the client pulls
+    /// the lossless stream itself and this stream never switches.
+    ///
+    /// # Parameters
+    ///
+    /// - `request`: the request being answered.
+    /// - `track`: the track being streamed.
+    /// - `lease`: the lease on the playable fast-start file.
+    ///
+    /// # Errors
+    ///
+    /// Returns a server-side error when the encoder cannot be started or fails
+    /// before its first chunk, and when the response headers cannot be built.
+    async fn serve_fast_start(
+        &self,
+        request: &StreamRequest,
+        track: EntityId,
+        lease: FastStartLease,
+    ) -> Result<Response, StreamError> {
+        let format = match request.format {
+            StreamFormat::Transcode(format) => format,
+            _ => TranscodeFormat::Mp3,
+        };
+        let mut response = Response::new(Body::empty());
+        *response.status_mut() = StatusCode::OK;
+        let headers = response.headers_mut();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static(format.content_type()),
+        );
+        headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("none"));
+        if request.method == Method::HEAD {
+            return Ok(response);
+        }
+        let handoff = HandoffRequest {
+            path: lease.path.clone(),
+            growing: lease.growing.clone(),
+            switch: (request.fast_start == FastStartMode::Server).then(|| lease.handoff.clone()),
+            format,
+            max_bitrate_kbps: request.max_bitrate_kbps,
+        };
+        let mut encoded = self
+            .ffmpeg
+            .handoff_transcode(handoff)
+            .await
+            .map_err(internal)?;
+        let first =
+            first_chunk(tokio::time::timeout(FAST_START_FIRST_CHUNK_TIMEOUT, encoded.next()).await)
+                .map_err(internal)?;
+        lease.mark_playing();
+        let (delivered, flag) = AudioDelivered::flag();
+        self.sessions.register(
+            request.user_id,
+            track.uuid(),
+            request.client.as_deref(),
+            delivered,
+        );
+        let body = stream::iter(first.map(Ok))
+            .chain(encoded)
+            .map(move |chunk| {
+                let _lease = &lease;
+                chunk
+            });
+        *response.body_mut() = delivered_body(body, flag);
+        Ok(response)
     }
 
     /// Serves the file of a watched acquisition that just ended.
@@ -989,6 +1147,17 @@ pub trait PendingSource: Send + Sync {
         requested_by: Option<Uuid>,
         can_acquire: bool,
     ) -> Result<PendingOutcome, AcquireError>;
+
+    /// Returns a lease on an acquisition's playable fast-start file.
+    ///
+    /// # Parameters
+    ///
+    /// - `acquisition`: the acquisition to lease from.
+    ///
+    /// # Returns
+    ///
+    /// The lease, or `None` when no fast-start file is playable.
+    fn fast_start(&self, acquisition: Uuid) -> Option<FastStartLease>;
 }
 
 /// What the acquisition layer decided about a pending track.
@@ -1037,6 +1206,11 @@ impl PendingSource for AcquisitionOrchestrator {
             AcquireOutcome::Denied { reason, .. } => PendingOutcome::Denied { reason },
         })
     }
+
+    /// Delegates to the orchestrator's fast-start lease.
+    fn fast_start(&self, acquisition: Uuid) -> Option<FastStartLease> {
+        AcquisitionOrchestrator::fast_start(self, acquisition)
+    }
 }
 
 /// How long a client is told to wait after a `503`.
@@ -1045,6 +1219,9 @@ const RETRY_AFTER_SECS: u64 = 10;
 /// How long the first encoded chunk may take before the response commits to
 /// `200`; a slower encoder streams into the committed response.
 const FIRST_CHUNK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a fast-start stream waits for its first encoded chunk.
+const FAST_START_FIRST_CHUNK_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Decides what a transcode's first awaited chunk says about the status.
 ///

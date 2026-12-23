@@ -1,4 +1,4 @@
-package hearthsound:plugin@0.5.0;
+package hearthsound:plugin@0.6.0;
 
 interface acquisition {
   use types.{id-pair, provider-error};
@@ -11,7 +11,9 @@ interface acquisition {
   record candidate { token: string, title: string, path: string, files: list<candidate-file>, source: source-info }
   variant search-state { running(list<candidate>), complete(list<candidate>) }
   record output-file { root: string, path: string, track-index: option<u32> }
-  record progress { bytes: u64, total-bytes: option<u64>, speed-bps: option<u64> }
+  /// How far a download has got. `progressive-file` is the staging-relative file the download is writing
+  /// that is already playable from its start and only grows; absent when none.
+  record progress { bytes: u64, total-bytes: option<u64>, speed-bps: option<u64>, progressive-file: option<output-file> }
   variant download-state { queued(option<u32>), running(progress), complete(list<output-file>), failed(string) }
   get-capabilities: func() -> capabilities;
   start-search: func(q: query) -> result<string, provider-error>;

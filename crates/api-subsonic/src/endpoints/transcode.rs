@@ -174,6 +174,7 @@ pub async fn get_transcode_stream(call: BinaryCall) -> HttpResponse {
         offset,
         max_channels: target.as_ref().and_then(|target| target.max_channels),
         can_acquire: call.principal().can_acquire,
+        fast_start: crate::stream::FastStartMode::Server,
     };
     match call.state().stream().serve(&request).await {
         Ok(response) => response,

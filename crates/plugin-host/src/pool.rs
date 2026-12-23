@@ -12,9 +12,9 @@
 //! A pool is generic over the [`World`] it drives, so every provider adapter
 //! shares this one implementation while each still gets its own world handle
 //! back from the store. Each hosted plugin API version contributes its own
-//! `World` impls - the `v5` worlds keep their plain names and the `v4` worlds
-//! carry a `4` suffix - so trap accounting, the permits and the deadlines are
-//! the same code for both.
+//! `World` impls - the `v5` worlds keep their plain names, the `v6` worlds
+//! carry a `6` suffix and the `v4` worlds a `4` suffix - so trap accounting,
+//! the permits and the deadlines are the same code for all three.
 
 use std::collections::VecDeque;
 use std::future::Future;
@@ -44,6 +44,17 @@ use crate::api::v5::bindings::{
     ArtworkProvider, ArtworkProviderPre, CatalogProvider, CatalogProviderPre, DiscoveryProvider,
     DiscoveryProviderPre, MetadataProvider, MetadataProviderPre, ScrobbleProvider,
     ScrobbleProviderPre, VerificationProvider, VerificationProviderPre,
+};
+use crate::api::v6::bindings::{
+    AccountLinkProvider as AccountLinkProvider6, AccountLinkProviderPre as AccountLinkProviderPre6,
+    AcquisitionProvider as AcquisitionProvider6, AcquisitionProviderPre as AcquisitionProviderPre6,
+    ArtworkProvider as ArtworkProvider6, ArtworkProviderPre as ArtworkProviderPre6,
+    CatalogProvider as CatalogProvider6, CatalogProviderPre as CatalogProviderPre6,
+    DiscoveryProvider as DiscoveryProvider6, DiscoveryProviderPre as DiscoveryProviderPre6,
+    MetadataProvider as MetadataProvider6, MetadataProviderPre as MetadataProviderPre6,
+    ScrobbleProvider as ScrobbleProvider6, ScrobbleProviderPre as ScrobbleProviderPre6,
+    VerificationProvider as VerificationProvider6,
+    VerificationProviderPre as VerificationProviderPre6,
 };
 use crate::files::FileAccess;
 use crate::http::HttpClient;
@@ -390,6 +401,158 @@ impl World for AccountLinkProvider4 {
         component: &Component,
     ) -> Result<Self::Pre, wasmtime::Error> {
         AccountLinkProviderPre4::new(linker.instantiate_pre(component)?)
+    }
+
+    async fn instantiate(
+        pre: &Self::Pre,
+        store: &mut Store<InstanceState>,
+    ) -> Result<Self::Instance, wasmtime::Error> {
+        pre.instantiate_async(store).await
+    }
+}
+
+impl World for CatalogProvider6 {
+    type Pre = CatalogProviderPre6<InstanceState>;
+    type Instance = CatalogProvider6;
+
+    fn prepare(
+        linker: &Linker<InstanceState>,
+        component: &Component,
+    ) -> Result<Self::Pre, wasmtime::Error> {
+        CatalogProviderPre6::new(linker.instantiate_pre(component)?)
+    }
+
+    async fn instantiate(
+        pre: &Self::Pre,
+        store: &mut Store<InstanceState>,
+    ) -> Result<Self::Instance, wasmtime::Error> {
+        pre.instantiate_async(store).await
+    }
+}
+
+impl World for MetadataProvider6 {
+    type Pre = MetadataProviderPre6<InstanceState>;
+    type Instance = MetadataProvider6;
+
+    fn prepare(
+        linker: &Linker<InstanceState>,
+        component: &Component,
+    ) -> Result<Self::Pre, wasmtime::Error> {
+        MetadataProviderPre6::new(linker.instantiate_pre(component)?)
+    }
+
+    async fn instantiate(
+        pre: &Self::Pre,
+        store: &mut Store<InstanceState>,
+    ) -> Result<Self::Instance, wasmtime::Error> {
+        pre.instantiate_async(store).await
+    }
+}
+
+impl World for ArtworkProvider6 {
+    type Pre = ArtworkProviderPre6<InstanceState>;
+    type Instance = ArtworkProvider6;
+
+    fn prepare(
+        linker: &Linker<InstanceState>,
+        component: &Component,
+    ) -> Result<Self::Pre, wasmtime::Error> {
+        ArtworkProviderPre6::new(linker.instantiate_pre(component)?)
+    }
+
+    async fn instantiate(
+        pre: &Self::Pre,
+        store: &mut Store<InstanceState>,
+    ) -> Result<Self::Instance, wasmtime::Error> {
+        pre.instantiate_async(store).await
+    }
+}
+
+impl World for AcquisitionProvider6 {
+    type Pre = AcquisitionProviderPre6<InstanceState>;
+    type Instance = AcquisitionProvider6;
+
+    fn prepare(
+        linker: &Linker<InstanceState>,
+        component: &Component,
+    ) -> Result<Self::Pre, wasmtime::Error> {
+        AcquisitionProviderPre6::new(linker.instantiate_pre(component)?)
+    }
+
+    async fn instantiate(
+        pre: &Self::Pre,
+        store: &mut Store<InstanceState>,
+    ) -> Result<Self::Instance, wasmtime::Error> {
+        pre.instantiate_async(store).await
+    }
+}
+
+impl World for VerificationProvider6 {
+    type Pre = VerificationProviderPre6<InstanceState>;
+    type Instance = VerificationProvider6;
+
+    fn prepare(
+        linker: &Linker<InstanceState>,
+        component: &Component,
+    ) -> Result<Self::Pre, wasmtime::Error> {
+        VerificationProviderPre6::new(linker.instantiate_pre(component)?)
+    }
+
+    async fn instantiate(
+        pre: &Self::Pre,
+        store: &mut Store<InstanceState>,
+    ) -> Result<Self::Instance, wasmtime::Error> {
+        pre.instantiate_async(store).await
+    }
+}
+
+impl World for ScrobbleProvider6 {
+    type Pre = ScrobbleProviderPre6<InstanceState>;
+    type Instance = ScrobbleProvider6;
+
+    fn prepare(
+        linker: &Linker<InstanceState>,
+        component: &Component,
+    ) -> Result<Self::Pre, wasmtime::Error> {
+        ScrobbleProviderPre6::new(linker.instantiate_pre(component)?)
+    }
+
+    async fn instantiate(
+        pre: &Self::Pre,
+        store: &mut Store<InstanceState>,
+    ) -> Result<Self::Instance, wasmtime::Error> {
+        pre.instantiate_async(store).await
+    }
+}
+
+impl World for DiscoveryProvider6 {
+    type Pre = DiscoveryProviderPre6<InstanceState>;
+    type Instance = DiscoveryProvider6;
+
+    fn prepare(
+        linker: &Linker<InstanceState>,
+        component: &Component,
+    ) -> Result<Self::Pre, wasmtime::Error> {
+        DiscoveryProviderPre6::new(linker.instantiate_pre(component)?)
+    }
+
+    async fn instantiate(
+        pre: &Self::Pre,
+        store: &mut Store<InstanceState>,
+    ) -> Result<Self::Instance, wasmtime::Error> {
+        pre.instantiate_async(store).await
+    }
+}
+
+impl World for AccountLinkProvider6 {
+    type Pre = AccountLinkProviderPre6<InstanceState>;
+    type Instance = AccountLinkProvider6;
+
+    fn prepare(
+        linker: &Linker<InstanceState>,
+        component: &Component,
+    ) -> Result<Self::Pre, wasmtime::Error> {
+        AccountLinkProviderPre6::new(linker.instantiate_pre(component)?)
     }
 
     async fn instantiate(

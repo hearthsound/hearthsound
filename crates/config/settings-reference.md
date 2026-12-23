@@ -23,6 +23,10 @@ Each setting is read by env > file > database > default.
 | `acquisition.unavailable_cooldown_hours` | 6 | Cooldown in hours before an unavailable track is retried | 0..=8760 |
 | `acquisition.attempt_timeout_secs` | 21600 | Longest a download attempt may run before it is abandoned; 0 disables the limit | 0..=604800 |
 | `acquisition.verify.quarantine_days` | 30 | How long a source that failed fingerprint verification is skipped | 1..=365 |
+| `acquisition.fast_start.enabled` | false | Whether a play request also starts a progressive fast-start download |
+| `acquisition.fast_start.instance` | `app.hearthsound.ytdlp` | Slug or plugin id of the progressive acquisition instance a fast start downloads through |
+| `acquisition.fast_start.when` | `if_eta_exceeds` | When a fast start runs: always, or only when the lossless download is not expected within the threshold | always, if_eta_exceeds |
+| `acquisition.fast_start.eta_threshold_secs` | 20 | Expected lossless wait in seconds above which a fast start runs under `if_eta_exceeds` | 0..=3600 |
 
 ## artwork
 

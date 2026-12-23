@@ -11,6 +11,7 @@ mod announce;
 mod batch;
 mod common;
 mod download;
+mod fast_start;
 mod identity;
 mod import;
 mod lifecycle;

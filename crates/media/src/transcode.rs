@@ -361,8 +361,33 @@ pub(crate) fn transcode_args(request: &TranscodeRequest) -> Vec<OsString> {
     args.push("-i".into());
     args.push(request.path.as_os_str().to_owned());
     args.push("-vn".into());
-    args.extend(request.format.encoder_args(request.bitrate_kbps()));
-    if let Some(channels) = request.max_channels {
+    args.extend(output_args(
+        request.format,
+        request.bitrate_kbps(),
+        request.max_channels,
+    ));
+    args
+}
+
+/// Builds the encoder and output arguments of a transcode.
+///
+/// # Parameters
+///
+/// - `format`: the output format.
+/// - `bitrate_kbps`: the target bitrate in kbit/s.
+/// - `max_channels`: how many channels the output carries, or `None` for the
+///   source's own.
+///
+/// # Returns
+///
+/// The `-c:a` encoder, bitrate, optional `-ac`, flush and output arguments.
+pub(crate) fn output_args(
+    format: TranscodeFormat,
+    bitrate_kbps: u32,
+    max_channels: Option<u8>,
+) -> Vec<OsString> {
+    let mut args = format.encoder_args(bitrate_kbps);
+    if let Some(channels) = max_channels {
         args.push("-ac".into());
         args.push(channels.to_string().into());
     }

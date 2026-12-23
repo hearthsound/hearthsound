@@ -33,13 +33,16 @@
 //! ```
 #![forbid(unsafe_code)]
 
+pub mod align;
 mod error;
 pub mod ffmpeg;
 pub mod fingerprint;
+pub mod handoff;
 pub mod probe;
 pub mod tags;
 pub mod transcode;
 
+pub use align::{Alignment, align_at, align_files, correlate};
 pub use error::MediaError;
 pub use ffmpeg::{FfmpegProcess, FfmpegRunner};
 pub use fingerprint::{Fingerprint, fingerprint};

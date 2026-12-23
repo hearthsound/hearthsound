@@ -357,6 +357,48 @@ impl QualityProfile {
         }
     }
 
+    /// Returns the `fast-start` profile, which prefers lossy tiers first.
+    ///
+    /// This profile is used only by a fast-start search: lossy candidates are
+    /// tried before lossless ones because the point is to hear audio promptly.
+    /// It is not selectable through `acquisition.quality_profile`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use hearthsound_acquire::profile::QualityProfile;
+    /// use hearthsound_core::QualityTier;
+    ///
+    /// let profile = QualityProfile::fast_start();
+    /// assert_eq!(profile.name, "fast-start");
+    /// assert_eq!(profile.minimum, QualityTier::LossyLow);
+    /// assert_eq!(profile.cutoff, QualityTier::LossyHigh);
+    /// assert_eq!(
+    ///     profile.order,
+    ///     [
+    ///         QualityTier::LossyHigh,
+    ///         QualityTier::LossyMid,
+    ///         QualityTier::LossyLow,
+    ///         QualityTier::Lossless,
+    ///         QualityTier::LosslessHires,
+    ///     ]
+    /// );
+    /// ```
+    pub fn fast_start() -> QualityProfile {
+        QualityProfile {
+            name: "fast-start".to_owned(),
+            order: vec![
+                QualityTier::LossyHigh,
+                QualityTier::LossyMid,
+                QualityTier::LossyLow,
+                QualityTier::Lossless,
+                QualityTier::LosslessHires,
+            ],
+            minimum: QualityTier::LossyLow,
+            cutoff: QualityTier::LossyHigh,
+        }
+    }
+
     /// Looks up a built-in profile by name.
     ///
     /// # Parameters

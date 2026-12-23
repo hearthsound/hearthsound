@@ -221,7 +221,8 @@ pub use response::{
 pub use routes::{register, router, routes};
 pub use state::SubsonicState;
 pub use stream::{
-    PendingOutcome, PendingSource, StreamError, StreamFormat, StreamRequest, StreamService,
+    FastStartMode, PendingOutcome, PendingSource, StreamError, StreamFormat, StreamRequest,
+    StreamService,
 };
 pub use transcode_decision::{
     ClientInfo, CodecLimitation, CodecProfile, Decision, DirectPlayProfile, SourceStream,

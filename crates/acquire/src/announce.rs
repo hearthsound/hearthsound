@@ -110,5 +110,6 @@ fn significantly_changed(previous: &AcquisitionProgress, next: &AcquisitionProgr
         || previous.priority != next.priority
         || previous.instance != next.instance
         || previous.failure_reason != next.failure_reason
+        || previous.fast_start != next.fast_start
         || previous.file != next.file
 }

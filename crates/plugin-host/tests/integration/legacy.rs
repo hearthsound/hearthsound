@@ -1,9 +1,9 @@
-//! Integration test for a plugin built for the previous plugin API.
+//! Integration tests for plugins built for older plugin APIs.
 //!
-//! The host loads `hearthsound:plugin@0.5.0` and `hearthsound:plugin@0.4.0` at
-//! the same time. This test drives the frozen 0.4.0 path end to end: the plugin
-//! installs, the registry builds it into a catalog provider, and a search
-//! crosses the boundary through the `v4` adapters.
+//! The host loads `hearthsound:plugin@0.6.0`, `0.5.0` and `0.4.0` at the same
+//! time. These tests drive each frozen path end to end: the plugin installs,
+//! the registry builds it into a catalog provider, and a search crosses the
+//! boundary through that version's adapters.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -19,11 +19,14 @@ use hearthsound_plugin_host::manifest::ApiVersion;
 use hearthsound_plugin_host::{
     InstanceService, InstanceSpec, PluginHost, PluginRepository, PluginSource, ProviderRegistry,
 };
-use hearthsound_test_support::{LEGACY_CATALOG, fixture_plugin};
+use hearthsound_test_support::{LEGACY_CATALOG, LEGACY_CATALOG_V5, fixture_plugin};
 use serde_json::json;
 
 /// The id the legacy catalog fixture declares.
 const LEGACY_ID: &str = "com.example.legacy-catalog";
+
+/// The id the 0.5 catalog fixture declares.
+const LEGACY_V5_ID: &str = "com.example.legacy-catalog-v5";
 
 fn settings() -> Arc<SettingsStore> {
     Arc::new(
@@ -38,8 +41,14 @@ async fn database(dir: &Path) -> Arc<Database> {
     Arc::new(database)
 }
 
-#[tokio::test]
-async fn a_legacy_plugin_serves_a_catalog_search() {
+/// Installs a legacy catalog fixture and verifies it serves a search through
+/// its frozen API version.
+async fn a_legacy_plugin_serves_a_catalog_search(
+    archive: &str,
+    id: &str,
+    api: ApiVersion,
+    api_name: &str,
+) {
     let dir = tempfile::tempdir().unwrap();
     let database = database(dir.path()).await;
     let host = Arc::new(
@@ -53,25 +62,25 @@ async fn a_legacy_plugin_serves_a_catalog_search() {
     let repository = PluginRepository::new(&database);
     let secrets = SecretKey::generate().secret_box();
 
-    let installed = host.install(&fixture_plugin(LEGACY_CATALOG)).await.unwrap();
+    let installed = host.install(&fixture_plugin(archive)).await.unwrap();
     assert_eq!(
         installed.api(),
-        ApiVersion::V0_4,
+        api,
         "the fixture is built for the frozen API"
     );
-    assert_eq!(installed.manifest().id, LEGACY_ID);
+    assert_eq!(installed.manifest().id, id);
 
     let registration = repository
         .register(&installed, PluginSource::Sideload)
         .await
         .unwrap();
-    assert_eq!(registration.api, "hearthsound:plugin@0.4.0");
+    assert_eq!(registration.api, api_name);
 
     let service = InstanceService::new(Arc::clone(&host), repository.clone(), secrets.clone());
     service
         .create(&InstanceSpec {
             slug: "legacy".to_owned(),
-            plugin_id: LEGACY_ID.to_owned(),
+            plugin_id: id.to_owned(),
             display_name: "Legacy catalog".to_owned(),
             server_config: json!({}),
             host_config: json!(null),
@@ -109,4 +118,26 @@ async fn a_legacy_plugin_serves_a_catalog_search() {
     );
     // A 0.3.0 plugin cannot report an album count.
     assert_eq!(results.artists.first().and_then(|a| a.album_count), None);
+}
+
+#[tokio::test]
+async fn a_v4_legacy_plugin_serves_a_catalog_search() {
+    a_legacy_plugin_serves_a_catalog_search(
+        LEGACY_CATALOG,
+        LEGACY_ID,
+        ApiVersion::V0_4,
+        "hearthsound:plugin@0.4.0",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_v5_legacy_plugin_serves_a_catalog_search() {
+    a_legacy_plugin_serves_a_catalog_search(
+        LEGACY_CATALOG_V5,
+        LEGACY_V5_ID,
+        ApiVersion::V0_5,
+        "hearthsound:plugin@0.5.0",
+    )
+    .await;
 }

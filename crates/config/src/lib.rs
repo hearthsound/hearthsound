@@ -502,6 +502,19 @@ pub mod keys {
     /// How long a source that failed fingerprint verification is skipped.
     pub const ACQUISITION_VERIFY_QUARANTINE_DAYS: SettingKey<i64> =
         SettingKey::new("acquisition.verify.quarantine_days");
+    /// Whether a play request also starts a progressive fast-start download.
+    pub const ACQUISITION_FAST_START_ENABLED: SettingKey<bool> =
+        SettingKey::new("acquisition.fast_start.enabled");
+    /// Slug or plugin id of the instance a fast start downloads through.
+    pub const ACQUISITION_FAST_START_INSTANCE: SettingKey<String> =
+        SettingKey::new("acquisition.fast_start.instance");
+    /// When a fast start runs: `always` or `if_eta_exceeds`.
+    pub const ACQUISITION_FAST_START_WHEN: SettingKey<String> =
+        SettingKey::new("acquisition.fast_start.when");
+    /// Expected lossless wait in seconds above which a fast start runs under
+    /// `if_eta_exceeds`.
+    pub const ACQUISITION_FAST_START_ETA_THRESHOLD_SECS: SettingKey<i64> =
+        SettingKey::new("acquisition.fast_start.eta_threshold_secs");
 
     /// Whether upcoming queue items are prefetched.
     pub const PREFETCH_ENABLED: SettingKey<bool> = SettingKey::new("prefetch.enabled");
@@ -625,6 +638,10 @@ const BYTES_UNIT: &str = "bytes";
 /// The quality profiles an operator can select.
 const QUALITY_PROFILES: &[&str] = &["lossless-preferred", "compact"];
 
+/// When a fast start runs: always, or only when the lossless download is
+/// expected to wait longer than the threshold.
+const FAST_START_WHEN: &[&str] = &["always", "if_eta_exceeds"];
+
 /// The cache eviction orders an operator can select.
 const EVICTION_ORDERS: &[&str] = &["lru", "lfu", "fifo"];
 
@@ -721,7 +738,7 @@ impl SettingsRegistry {
     /// Builds the registry of every setting the server knows.
     ///
     /// The registry carries the built-in defaults and the constraint of each
-    /// setting. Keys of features that have not landed yet (fast start, scheduled
+    /// setting. Keys of features that have not landed yet (scheduled
     /// pre-acquisition, upgrades, radio) and the `tools.<name>.*` keys of tools
     /// no built-in feature runs are not registered.
     ///
@@ -737,7 +754,7 @@ impl SettingsRegistry {
     /// let registry = SettingsRegistry::builtin();
     /// let def = registry.def(keys::STREAM_PENDING_MODE.name()).unwrap();
     /// assert!(def.user_overridable == false);
-    /// assert_eq!(registry.def("acquisition.fast_start.enabled"), None);
+    /// assert_eq!(registry.def("radio.remote_ratio"), None);
     /// ```
     pub fn builtin() -> SettingsRegistry {
         SettingsRegistry {
@@ -982,6 +999,32 @@ impl SettingsRegistry {
                     SettingKind::Integer { min: 1, max: 365 },
                     SettingValue::Integer(30),
                     "How long a source that failed fingerprint verification is skipped",
+                ),
+                def(
+                    keys::ACQUISITION_FAST_START_ENABLED,
+                    SettingKind::Bool,
+                    SettingValue::Bool(false),
+                    "Whether a play request also starts a progressive fast-start download",
+                ),
+                def(
+                    keys::ACQUISITION_FAST_START_INSTANCE,
+                    SettingKind::String { allowed: &[] },
+                    SettingValue::String("app.hearthsound.ytdlp".to_owned()),
+                    "Slug or plugin id of the progressive acquisition instance a fast start downloads through",
+                ),
+                def(
+                    keys::ACQUISITION_FAST_START_WHEN,
+                    SettingKind::String {
+                        allowed: FAST_START_WHEN,
+                    },
+                    SettingValue::String("if_eta_exceeds".to_owned()),
+                    "When a fast start runs: always, or only when the lossless download is not expected within the threshold",
+                ),
+                def(
+                    keys::ACQUISITION_FAST_START_ETA_THRESHOLD_SECS,
+                    SettingKind::Integer { min: 0, max: 3_600 },
+                    SettingValue::Integer(20),
+                    "Expected lossless wait in seconds above which a fast start runs under `if_eta_exceeds`",
                 ),
                 def(
                     keys::TOOLS_YT_DLP_PATH,
@@ -2063,9 +2106,7 @@ mod tests {
     fn unlanded_feature_keys_are_not_registered() {
         let registry = SettingsRegistry::builtin();
         for key in [
-            "acquisition.fast_start.enabled",
             "acquisition.verify.fingerprint",
-            "acquisition.fast_start.instance",
             "preacquire.max_tracks_per_run",
             "upgrades.include_cached",
             "radio.remote_ratio",

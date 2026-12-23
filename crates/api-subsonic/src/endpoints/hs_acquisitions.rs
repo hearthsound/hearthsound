@@ -15,7 +15,7 @@
 //! error 70 without it: a client that did not opt in must not see a feature the
 //! base protocol does not have.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use hearthsound_acquire::AcquireError;
 use hearthsound_acquire::orchestrator::{
@@ -141,6 +141,10 @@ fn requested(call: &Call) -> Vec<String> {
 async fn availabilities(call: &Call, ids: &[String]) -> Result<Vec<Object>, SubsonicError> {
     let state = call.state();
     let user = call.principal().user_id.uuid();
+    let fast_starts = state
+        .acquisitions()
+        .map(|orchestrator| orchestrator.playable_fast_starts())
+        .unwrap_or_default();
     let mut subjects = HashMap::new();
     for id in ids {
         if let Some(subject) = vendor::resolve(state, id).await? {
@@ -204,6 +208,9 @@ async fn availabilities(call: &Call, ids: &[String]) -> Result<Vec<Object>, Subs
             let track = EntityId::from_uuid(IdPrefix::Track, standing.entity);
             if let Some(row) = active.get(&track) {
                 entry = entry.set("acquisitionId", acquisition_id(row.id));
+                if fast_starts.contains(&row.id) {
+                    entry = entry.set("fastStart", true);
+                }
                 if let Some(percent) = row.percent() {
                     entry = entry.set("percent", i64::from(percent));
                 }
@@ -505,6 +512,7 @@ async fn record(
     instances: &HashMap<Uuid, String>,
     rows: &mut Vec<Object>,
 ) -> Result<(), SubsonicError> {
+    let fast_starts = orchestrator.playable_fast_starts();
     match outcome {
         AcquireOutcome::Started(handle) | AcquireOutcome::Joined(handle) => {
             let row = orchestrator
@@ -513,7 +521,7 @@ async fn record(
                 .await
                 .map_err(|error| failure(ACQUIRE_OPERATION, &error))?;
             if let Some(row) = row {
-                rows.push(acquisition_row(&row, instances));
+                rows.push(acquisition_row(&row, instances, &fast_starts));
             }
             Ok(())
         }
@@ -531,7 +539,7 @@ async fn record(
                     .map_err(|error| failure(ACQUIRE_OPERATION, &error))?
             };
             if let Some(row) = latest.get(&track_id) {
-                rows.push(acquisition_row(row, instances));
+                rows.push(acquisition_row(row, instances, &fast_starts));
             }
             Ok(())
         }
@@ -551,18 +559,26 @@ async fn record(
 ///
 /// - `row`: the ledger row.
 /// - `instances`: the instance slugs the registry serves, keyed by id.
+/// - `fast_starts`: the acquisitions whose fast-start file is playable now.
 ///
 /// # Returns
 ///
 /// The row, in the order the vendor extension documents: its client id, its
-/// target, its state and priority, and the optional progress, instance and
-/// failure.
-fn acquisition_row(row: &AcquisitionRow, instances: &HashMap<Uuid, String>) -> Object {
+/// target, its state and priority, and the optional progress, instance, fast
+/// start and failure.
+fn acquisition_row(
+    row: &AcquisitionRow,
+    instances: &HashMap<Uuid, String>,
+    fast_starts: &HashSet<Uuid>,
+) -> Object {
     let mut object = Object::new()
         .set("id", acquisition_id(row.id))
         .set("targetId", target_id(row))
         .set("state", row.state.as_str())
         .set("priority", row.priority.as_str());
+    if fast_starts.contains(&row.id) {
+        object = object.set("fastStart", true);
+    }
     if let Some(percent) = row.percent() {
         object = object.set("percent", i64::from(percent));
     }
@@ -664,9 +680,10 @@ pub async fn hs_get_acquisitions(call: Call) -> Encoded {
         Err(error) => return call.encode(Response::failed(failure(LIST_OPERATION, &error))),
     };
     let instances = instance_slugs(state);
+    let fast_starts = orchestrator.playable_fast_starts();
     let entries: Vec<Object> = rows
         .iter()
-        .map(|row| acquisition_row(row, &instances))
+        .map(|row| acquisition_row(row, &instances, &fast_starts))
         .collect();
     call.encode(Response::ok().member(
         "acquisitions",

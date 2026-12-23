@@ -16,6 +16,7 @@ data-encoding.workspace = true
 futures-util.workspace = true
 hearthsound-core = { path = "../core" }
 lofty.workspace = true
+rustfft.workspace = true
 rusty-chromaprint.workspace = true
 symphonia.workspace = true
 thiserror.workspace = true

@@ -414,9 +414,10 @@ fn to_core_source(source: acquisition::SourceInfo) -> SourceInfo {
 fn to_core_download_state(state: acquisition::DownloadState) -> DownloadState {
     match state {
         acquisition::DownloadState::Queued(position) => DownloadState::Queued(position),
-        acquisition::DownloadState::Running(progress) => {
-            DownloadState::Running(to_core_progress(progress))
-        }
+        acquisition::DownloadState::Running(progress) => DownloadState::Running {
+            progress: to_core_progress(progress),
+            progressive_file: None,
+        },
         acquisition::DownloadState::Complete(files) => DownloadState::Complete(
             files
                 .into_iter()

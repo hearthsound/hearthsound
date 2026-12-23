@@ -44,6 +44,7 @@ use uuid::Uuid;
 use crate::announce::ANNOUNCE_INTERVAL;
 use crate::budget::SlotPermit;
 use crate::error::AcquireError;
+use crate::fast_start::{HOPELESS_FAILED_CANDIDATES, HopelessClock};
 use crate::import::HandoffOutcome;
 use crate::orchestrator::AcquisitionOrchestrator;
 use crate::repo::AcquisitionRow;
@@ -61,7 +62,7 @@ const COMPLETION_MAX_WAIT: Duration = Duration::from_secs(30);
 /// A transient backend error is retried this many times before the candidate is
 /// abandoned; the poll interval separates the attempts. Three failures in a row
 /// - the retries and the original - mean the backend is gone rather than busy.
-const POLL_RETRY_LIMIT: u32 = 2;
+pub(crate) const POLL_RETRY_LIMIT: u32 = 2;
 
 /// The root name that addresses an acquisition's own staging directory.
 pub(crate) const STAGING_ROOT: &str = "staging";
@@ -120,6 +121,9 @@ enum CandidateAttempt {
     LostToken,
     /// The instance serving the attempt left the acquisition layer.
     Abandoned,
+    /// The lossless download cannot finish before the fast-start file ends, so
+    /// the fast-start file takes over.
+    Hopeless,
 }
 
 /// What one candidate's attempt leaves to do.
@@ -590,6 +594,7 @@ impl AcquisitionOrchestrator {
 
         let mut attempts = row.attempts;
         let mut failure: Option<(FailureReason, Option<String>)> = None;
+        let mut failed_candidates = 0usize;
         for attempt in plan.attempts.iter().take(max_candidates) {
             let Some(instance) = instances.get(attempt.instance_index) else {
                 continue;
@@ -680,11 +685,31 @@ impl AcquisitionOrchestrator {
                     // Whatever the rejected candidate left behind must not be
                     // found by the next one.
                     self.clear_staging(row.id).await;
+                    failed_candidates += 1;
+                    if failed_candidates >= HOPELESS_FAILED_CANDIDATES
+                        && self.fast_start_can_take_over(row.id)
+                    {
+                        let (fallback_reason, fallback_detail) = failure
+                            .clone()
+                            .unwrap_or((FailureReason::AllCandidatesFailed, None));
+                        return self
+                            .fall_back_to_fast_start(
+                                row,
+                                fallback_reason,
+                                fallback_detail.as_deref(),
+                            )
+                            .await;
+                    }
                 }
             }
         }
 
         let (reason, detail) = failure.unwrap_or((FailureReason::AllCandidatesFailed, None));
+        if self.fast_start_can_take_over(row.id) {
+            return self
+                .fall_back_to_fast_start(row, reason, detail.as_deref())
+                .await;
+        }
         let quarantined = reason == FailureReason::VerificationFailed
             && detail
                 .as_deref()
@@ -750,6 +775,7 @@ impl AcquisitionOrchestrator {
                 Ok(DownloadOutcome::Stopped)
             }
             SearchOutcome::Failed(_)
+            | SearchOutcome::Hopeless(_)
             | SearchOutcome::Cancelled
             | SearchOutcome::AlbumPlanned { .. } => {
                 let detail =
@@ -982,6 +1008,16 @@ impl AcquisitionOrchestrator {
                     .restart_search(
                         row,
                         "the instance that served the download was disabled or removed",
+                    )
+                    .await?;
+                Ok(AttemptVerdict::Done(outcome))
+            }
+            CandidateAttempt::Hopeless => {
+                let outcome = self
+                    .fall_back_to_fast_start(
+                        row,
+                        FailureReason::Timeout,
+                        Some("the lossless download could not finish before the fast-start file ends"),
                     )
                     .await?;
                 Ok(AttemptVerdict::Done(outcome))
@@ -1327,6 +1363,10 @@ impl AcquisitionOrchestrator {
                 Some("the backend lost the download token".to_owned()),
             )))),
             CandidateAttempt::Abandoned => Ok(AlbumVerdict::Abandoned),
+            CandidateAttempt::Hopeless => Ok(AlbumVerdict::Next(Some((
+                FailureReason::Timeout,
+                Some("the download could not finish before the fast-start file ends".to_owned()),
+            )))),
             CandidateAttempt::Preempted => unreachable!("the preemption loop retries"),
         }
     }
@@ -1695,6 +1735,7 @@ impl AcquisitionOrchestrator {
         let mut last_progress = Instant::now();
         let mut poll_errors = 0_u32;
         let mut queued_since: Option<Instant> = None;
+        let mut hopeless = HopelessClock::default();
         let mut next_poll = Instant::now() + limits.poll_interval;
         let mut heartbeat =
             tokio::time::interval_at(Instant::now() + ANNOUNCE_INTERVAL, ANNOUNCE_INTERVAL);
@@ -1785,6 +1826,7 @@ impl AcquisitionOrchestrator {
             match state {
                 DownloadState::Queued(position) => {
                     let since = *queued_since.get_or_insert_with(Instant::now);
+                    hopeless.observe(Instant::now(), None, None);
                     self.announce_download(row, instance, Some(0), None);
                     if since.elapsed() >= limits.queue_timeout {
                         tracing::warn!(
@@ -1799,7 +1841,7 @@ impl AcquisitionOrchestrator {
                         });
                     }
                 }
-                DownloadState::Running(progress) => {
+                DownloadState::Running { progress, .. } => {
                     queued_since = None;
                     if progress.bytes > last_bytes {
                         last_bytes = progress.bytes;
@@ -1812,6 +1854,22 @@ impl AcquisitionOrchestrator {
                         speed_bps: progress.speed_bps,
                     };
                     self.announce_download(row, instance, stored.percent(), stored.eta_secs());
+                    if self.fast_start_can_take_over(row.id) {
+                        let now = Instant::now();
+                        let eta = stored
+                            .eta_secs()
+                            .map(|secs| Duration::from_secs(u64::from(secs)));
+                        let remaining = self.fast_start_remaining(row.id, now);
+                        if hopeless.observe(now, eta, remaining) {
+                            tracing::info!(
+                                acquisition = %row.id,
+                                instance = instance.slug().as_str(),
+                                "the lossless download cannot arrive before the fast-start file ends"
+                            );
+                            provider.cancel_download(&context, token).await;
+                            return Ok(CandidateAttempt::Hopeless);
+                        }
+                    }
                     if last_progress.elapsed() >= limits.stall_timeout {
                         tracing::warn!(
                             acquisition = %row.id,
@@ -1907,7 +1965,7 @@ impl AcquisitionOrchestrator {
                 reason: FailureReason::AllCandidatesFailed,
                 detail: Some(detail),
             }),
-            Ok(DownloadState::Queued(_) | DownloadState::Running(_)) => Ok(Stability::Failed {
+            Ok(DownloadState::Queued(_) | DownloadState::Running { .. }) => Ok(Stability::Failed {
                 reason: FailureReason::Timeout,
                 detail: Some("the transfer did not finish within the completion window".to_owned()),
             }),
@@ -1998,7 +2056,7 @@ impl AcquisitionOrchestrator {
     ///
     /// Returns [`AcquireError::Json`] when the candidate cannot be serialized
     /// and the ledger error when the row cannot be written.
-    async fn record_download(
+    pub(crate) async fn record_download(
         &self,
         id: Uuid,
         instance: &RegistryInstance,
@@ -2023,7 +2081,11 @@ impl AcquisitionOrchestrator {
     ///
     /// Returns [`AcquireError::Json`] when the progress cannot be serialized and
     /// the ledger error when the row cannot be written.
-    async fn record_progress(&self, id: Uuid, progress: &Progress) -> Result<(), AcquireError> {
+    pub(crate) async fn record_progress(
+        &self,
+        id: Uuid,
+        progress: &Progress,
+    ) -> Result<(), AcquireError> {
         let stored = serde_json::to_string(&StoredProgress {
             bytes: progress.bytes,
             total_bytes: progress.total_bytes,
@@ -2052,7 +2114,7 @@ impl AcquisitionOrchestrator {
     ///
     /// Returns [`AcquireError::Json`] when the candidate cannot be serialized and
     /// the ledger error when the row cannot be written.
-    async fn record_resolved(
+    pub(crate) async fn record_resolved(
         &self,
         id: Uuid,
         instance: &RegistryInstance,
@@ -2142,7 +2204,7 @@ async fn file_size(path: &Path) -> Result<u64, AcquireError> {
 /// Returns [`AcquireError::UnknownRoot`] when the file names a root the instance
 /// does not grant, and [`AcquireError::UnsafeOutputPath`] when the path leaves
 /// that root.
-fn resolve_output(
+pub(crate) fn resolve_output(
     instance: &RegistryInstance,
     context: &AcquisitionContext,
     file: &OutputFile,

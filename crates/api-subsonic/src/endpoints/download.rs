@@ -46,6 +46,7 @@ pub async fn download(call: BinaryCall) -> Response {
         offset: None,
         max_channels: None,
         can_acquire: false,
+        fast_start: crate::stream::FastStartMode::Off,
     };
     match call.state().stream().download(&request).await {
         Ok(response) => {

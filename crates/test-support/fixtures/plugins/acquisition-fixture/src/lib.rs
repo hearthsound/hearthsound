@@ -58,6 +58,11 @@ struct Config {
     download_bytes_per_poll: u64,
     /// The root a completed download lists for its output files.
     output_root: String,
+    /// A staging-relative file a progressive download reports as it writes.
+    progressive_file: Option<String>,
+    /// A staging-relative marker; until it exists the download never
+    /// completes.
+    complete_when: Option<String>,
     /// The suffix an output file must have to be reported.
     match_suffix: Option<String>,
     /// What the simulated backend does.
@@ -83,6 +88,8 @@ impl Default for Config {
             download_running_polls: 2,
             download_bytes_per_poll: 5000,
             output_root: "staging".to_string(),
+            progressive_file: None,
+            complete_when: None,
             match_suffix: None,
             scenario: Scenario::Normal,
             poll_failures: 0,
@@ -226,6 +233,13 @@ struct DownloadRecord {
     lost_reported: bool,
     /// The root the completed download lists.
     output_root: String,
+    /// A staging-relative file a progressive download reports as it writes.
+    #[serde(default)]
+    progressive_file: Option<String>,
+    /// A staging-relative marker; until it exists the download never
+    /// completes.
+    #[serde(default)]
+    complete_when: Option<String>,
     /// The suffix a reported output file must have.
     match_suffix: Option<String>,
     /// The album folder the download writes into, when it is an album folder.
@@ -383,6 +397,19 @@ fn output_files(record: &DownloadRecord) -> Result<Vec<OutputFile>, ProviderErro
     Ok(produced)
 }
 
+/// Returns the progressive output file of a download when configured.
+///
+/// # Parameters
+///
+/// - `record`: the download's persisted state.
+fn progressive_file(record: &DownloadRecord) -> Option<OutputFile> {
+    record.progressive_file.as_ref().map(|path| OutputFile {
+        root: "staging".to_string(),
+        path: path.clone(),
+        track_index: None,
+    })
+}
+
 /// Implements the lifecycle interface.
 impl lifecycle::Guest for AcquisitionFixture {
     fn validate_config(server_config: String) -> Result<(), Vec<String>> {
@@ -493,6 +520,8 @@ impl acquisition::Guest for AcquisitionFixture {
             lost_first: config.lost_token && next_token("lost")? == "lost-1",
             lost_reported: false,
             output_root: config.output_root,
+            progressive_file: config.progressive_file,
+            complete_when: config.complete_when,
             match_suffix: config.match_suffix,
             folder,
             requested_files: files,
@@ -530,6 +559,7 @@ impl acquisition::Guest for AcquisitionFixture {
                 bytes,
                 total_bytes: Some(record.total_bytes),
                 speed_bps: Some(1),
+                progressive_file: progressive_file(&record),
             }));
         }
 
@@ -538,6 +568,7 @@ impl acquisition::Guest for AcquisitionFixture {
                 bytes: record.bytes_per_poll,
                 total_bytes: Some(record.total_bytes),
                 speed_bps: Some(record.bytes_per_poll),
+                progressive_file: progressive_file(&record),
             }));
         }
 
@@ -556,6 +587,21 @@ impl acquisition::Guest for AcquisitionFixture {
                 bytes,
                 total_bytes: Some(record.total_bytes),
                 speed_bps: Some(record.bytes_per_poll),
+                progressive_file: progressive_file(&record),
+            }));
+        }
+
+        if let Some(marker) = &record.complete_when
+            && files::stat("staging", marker).is_none()
+        {
+            record.running_polls = record.running_polls.saturating_add(1);
+            let bytes = u64::from(record.running_polls) * record.bytes_per_poll;
+            kv::set_json(&download_key(&download_token), &record, None)?;
+            return Ok(DownloadState::Running(Progress {
+                bytes,
+                total_bytes: Some(record.total_bytes),
+                speed_bps: Some(record.bytes_per_poll),
+                progressive_file: progressive_file(&record),
             }));
         }
 

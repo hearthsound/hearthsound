@@ -57,6 +57,7 @@ use uuid::Uuid;
 use crate::announce::AnnounceGate;
 use crate::download::DownloadOutcome;
 use crate::error::AcquireError;
+use crate::fast_start::{FAST_START_DIR, FastStartSession};
 use crate::repo::{
     self, AcquisitionRepository, AcquisitionRow, AcquisitionSummary, LedgerQuery, ListFilter,
     NewAcquisition,
@@ -410,6 +411,35 @@ impl AcquisitionHandle {
                 .map_err(|_| AcquireError::UnknownAcquisition(self.id))?;
         }
     }
+
+    /// Waits until the acquisition ends, parks, or has a playable fast-start
+    /// file.
+    ///
+    /// This is [`AcquisitionHandle::wait_until_settled`] that also returns as
+    /// soon as [`AcquisitionProgress::fast_start`] is true, so a held stream
+    /// starts from the progressive file instead of waiting for lossless audio.
+    ///
+    /// # Returns
+    ///
+    /// The terminal snapshot, the first parked one, or the first one carrying a
+    /// playable fast-start file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AcquireError::UnknownAcquisition`] when the channel is closed
+    /// before one of those happens.
+    pub async fn wait_until_playable(mut self) -> Result<AcquisitionProgress, AcquireError> {
+        loop {
+            let snapshot = self.progress.borrow_and_update().clone();
+            if snapshot.is_terminal() || snapshot.awaiting_source || snapshot.fast_start {
+                return Ok(snapshot);
+            }
+            self.progress
+                .changed()
+                .await
+                .map_err(|_| AcquireError::UnknownAcquisition(self.id))?;
+        }
+    }
 }
 
 /// One acquisition's progress, as a waiter sees it.
@@ -442,6 +472,8 @@ pub struct AcquisitionProgress {
     pub awaiting_source: bool,
     /// Why the acquisition is waiting for a source, when it is parked.
     pub park_reason: Option<ParkReason>,
+    /// Whether a fast-start file is playable now.
+    pub fast_start: bool,
     /// The absolute path of a file the acquisition has produced, once its
     /// download completed and the files were resolved.
     ///
@@ -684,6 +716,11 @@ struct Inner {
     search_budgets: crate::budget::InstanceBudgets,
     /// The per-instance download slots and the in-flight registry.
     download_budgets: crate::budget::DownloadBudgets,
+    /// The live fast-start sessions, keyed by acquisition id.
+    fast_starts: Mutex<HashMap<Uuid, Arc<FastStartSession>>>,
+    /// Worker slots released early by a hopeless download's fast-start
+    /// fallback, so the task's end does not release them a second time.
+    early_released: Mutex<HashSet<Uuid>>,
     /// Whether the scheduler task has been started.
     started: AtomicBool,
     /// Wakes the scheduler when there is work.
@@ -807,6 +844,8 @@ impl AcquisitionOrchestrator {
                 running: AtomicUsize::new(0),
                 search_budgets: crate::budget::InstanceBudgets::new(),
                 download_budgets: crate::budget::DownloadBudgets::new(),
+                fast_starts: Mutex::new(HashMap::new()),
+                early_released: Mutex::new(HashSet::new()),
                 started: AtomicBool::new(false),
                 notify: Notify::new(),
             }),
@@ -964,6 +1003,13 @@ impl AcquisitionOrchestrator {
         &self.inner.download_budgets
     }
 
+    /// Returns the live fast-start sessions keyed by acquisition id.
+    pub(crate) fn fast_start_sessions(
+        &self,
+    ) -> MutexGuard<'_, HashMap<Uuid, Arc<FastStartSession>>> {
+        lock(&self.inner.fast_starts)
+    }
+
     /// Returns the root per-acquisition staging directories are created under.
     pub fn staging_root(&self) -> &Path {
         &self.inner.staging_root
@@ -1101,6 +1147,17 @@ impl AcquisitionOrchestrator {
                 active.requested_by,
             );
             self.stop_signal(active.id);
+            if request.priority == Priority::Play
+                && matches!(
+                    active.state,
+                    AcquisitionState::Queued
+                        | AcquisitionState::Resolving
+                        | AcquisitionState::Searching
+                        | AcquisitionState::Downloading
+                )
+            {
+                self.start_fast_start(active.id, track.id);
+            }
             return Ok(AcquireOutcome::Joined(handle));
         }
 
@@ -1207,6 +1264,7 @@ impl AcquisitionOrchestrator {
             "admitted an acquisition"
         );
 
+        let un_parked = parked.is_none();
         let progress = AcquisitionProgress {
             acquisition_id: id,
             target_id: track.id.to_string(),
@@ -1218,6 +1276,7 @@ impl AcquisitionOrchestrator {
             failure_reason: None,
             awaiting_source: parked.is_some(),
             park_reason: parked,
+            fast_start: false,
             file: None,
             requested_by: request.requested_by,
         };
@@ -1233,6 +1292,9 @@ impl AcquisitionOrchestrator {
         self.announce(&progress);
         self.publish_availability(track.id, Availability::Acquiring, None);
         self.notify_work();
+        if request.priority == Priority::Play && un_parked {
+            self.start_fast_start(id, track.id);
+        }
         Ok(AcquireOutcome::Started(handle))
     }
 
@@ -1706,6 +1768,7 @@ impl AcquisitionOrchestrator {
             failure_reason: None,
             awaiting_source: parked.is_some(),
             park_reason: parked,
+            fast_start: false,
             file: None,
             requested_by: request.requested_by,
         };
@@ -1815,6 +1878,16 @@ impl AcquisitionOrchestrator {
         }
         let this = Arc::clone(self);
         tokio::spawn(async move {
+            let fast_root = this.staging_root().join(FAST_START_DIR);
+            if let Err(error) = tokio::fs::remove_dir_all(&fast_root).await
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(
+                    path = %fast_root.display(),
+                    %error,
+                    "an old fast-start staging directory could not be removed"
+                );
+            }
             if let Err(error) = this.resume().await {
                 tracing::warn!(%error, "resuming the acquisitions of a previous process failed");
             }
@@ -1861,7 +1934,7 @@ impl AcquisitionOrchestrator {
                     return;
                 }
                 this.advance(row.id).await;
-                this.release_slot();
+                this.release_slot_for(row.id);
             });
         }
         self.notify_work();
@@ -2012,9 +2085,10 @@ impl AcquisitionOrchestrator {
             self.stop_signal(row.id);
             self.notify_work();
             let orchestrator = self.clone();
+            let id = row.id;
             tokio::spawn(async move {
-                orchestrator.advance(row.id).await;
-                orchestrator.release_slot();
+                orchestrator.advance(id).await;
+                orchestrator.release_slot_for(id);
             });
         }
     }
@@ -2141,6 +2215,19 @@ impl AcquisitionOrchestrator {
                     SearchOutcome::Cancelled => return Ok(()),
                     // A track search never produces album candidates.
                     SearchOutcome::AlbumPlanned { .. } => return Ok(()),
+                    // The lossless search found nothing and the fast-start
+                    // session can keep the file it already downloaded.
+                    SearchOutcome::Hopeless(reason) => {
+                        match self.fall_back_to_fast_start(&row, reason, None).await? {
+                            DownloadOutcome::Ready
+                            | DownloadOutcome::Stopped
+                            | DownloadOutcome::Cancelled => return Ok(()),
+                            DownloadOutcome::RestartSearch => {
+                                row.state = AcquisitionState::Searching;
+                                continue;
+                            }
+                        }
+                    }
                     // The search selected the candidates to try and logged
                     // them. The best one names the instance and the ETA a client
                     // sees while the download starts.
@@ -2242,7 +2329,7 @@ impl AcquisitionOrchestrator {
                 SearchOutcome::AwaitingSource => {
                     return self.park(&row, "no acquisition source is configured").await;
                 }
-                SearchOutcome::Failed(reason) => {
+                SearchOutcome::Failed(reason) | SearchOutcome::Hopeless(reason) => {
                     return self
                         .fail_album_acquisition(
                             &row,
@@ -3210,6 +3297,7 @@ impl AcquisitionOrchestrator {
         failure_reason: Option<FailureReason>,
         requested_by: Option<Uuid>,
     ) -> AcquisitionHandle {
+        let fast_start = self.fast_start_playable(id);
         let progress = AcquisitionProgress {
             acquisition_id: id,
             target_id: track_id.map(|track| track.to_string()).unwrap_or_default(),
@@ -3221,6 +3309,7 @@ impl AcquisitionOrchestrator {
             failure_reason,
             awaiting_source: false,
             park_reason: None,
+            fast_start,
             file: None,
             requested_by,
         };
@@ -3301,6 +3390,7 @@ impl AcquisitionOrchestrator {
                 instance: progress.instance.clone(),
                 failure_reason: progress.failure_reason,
                 awaiting_source: progress.awaiting_source,
+                fast_start: progress.fast_start,
                 park_reason: progress.park_reason,
             }),
         );
@@ -3361,6 +3451,7 @@ impl AcquisitionOrchestrator {
             failure_reason: row.failure_reason,
             awaiting_source: row.state == AcquisitionState::Queued && row.park_reason.is_some(),
             park_reason: row.park_reason,
+            fast_start: self.fast_start_playable(row.id),
             file: None,
             requested_by: row.requested_by,
         }
@@ -3432,6 +3523,33 @@ impl AcquisitionOrchestrator {
     fn release_slot(&self) {
         self.free_slot();
         self.notify_work();
+    }
+
+    /// Releases a worker slot early, for a task that handed off to a fast-start
+    /// fallback and keeps running for the import.
+    ///
+    /// The id is remembered so the task's end does not release the slot a
+    /// second time.
+    ///
+    /// # Parameters
+    ///
+    /// - `id`: the acquisition whose worker slot is freed.
+    pub(crate) fn release_slot_early(&self, id: Uuid) {
+        if lock(&self.inner.early_released).insert(id) {
+            self.release_slot();
+        }
+    }
+
+    /// Releases a task's worker slot unless it was already released early.
+    ///
+    /// # Parameters
+    ///
+    /// - `id`: the acquisition whose task is ending.
+    pub(crate) fn release_slot_for(&self, id: Uuid) {
+        if lock(&self.inner.early_released).remove(&id) {
+            return;
+        }
+        self.release_slot();
     }
 
     /// Returns a worker slot without waking the scheduler.

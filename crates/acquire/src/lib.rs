@@ -45,6 +45,7 @@ mod verify;
 pub mod adopt;
 pub mod announce;
 pub mod download;
+pub mod fast_start;
 pub mod normalize;
 pub mod orchestrator;
 pub mod path;

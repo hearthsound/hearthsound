@@ -42,7 +42,7 @@ use crate::repo::{self, AcquisitionRow};
 use crate::score::{MatchTarget, candidate_name};
 use crate::select::{
     AlbumAttemptPlan, AlbumSelectionRequest, AttemptPlan, CandidateSlot, RequestClass,
-    SelectionRequest, select_album_candidates, select_candidates,
+    ScoredCandidate, SelectionRequest, select_album_candidates, select_candidates,
 };
 
 /// What one search produced.
@@ -71,6 +71,9 @@ pub(crate) enum SearchOutcome {
     AwaitingSource,
     /// Nothing could be tried and the acquisition was failed.
     Failed(FailureReason),
+    /// Nothing could be tried, but a fast-start session can keep the file it
+    /// already downloaded.
+    Hopeless(FailureReason),
     /// The acquisition was cancelled while the search ran, so the backend
     /// searches were abandoned and the ledger row already says `cancelled`.
     Cancelled,
@@ -148,6 +151,127 @@ impl AcquisitionOrchestrator {
         let track_id = row
             .track_id
             .ok_or(AcquireError::UnknownAcquisition(row.id))?;
+        let snapshot = self.settings().current();
+        let profile = QualityProfile::builtin(&snapshot.get(keys::ACQUISITION_QUALITY_PROFILE)?)
+            .unwrap_or_default();
+        let (selection, query, poll_interval) = self.track_search_inputs(row, profile).await?;
+
+        // With no instance there is nothing to ask, and failing would cool the
+        // track down over a configuration that is about to change.
+        if !self.has_acquisition_source() {
+            tracing::info!(
+                acquisition = %row.id,
+                "a search found no acquisition source; waiting for one"
+            );
+            return Ok(SearchOutcome::AwaitingSource);
+        }
+        let mut run = LayerSearch {
+            orchestrator: self,
+            context: AcquisitionContext::new(self.staging_dir(row.id)),
+            query,
+            granularity: Granularity::Track,
+            selection,
+            album_tracks: Vec::new(),
+            poll_interval,
+            instances: Vec::new(),
+            slots: Vec::new(),
+            backend_failed: false,
+            cancelled: false,
+            stop: self.stop_signal(row.id),
+        };
+        for instance in self.registry().layers(Layer::Acquisition) {
+            if self.fast_start_instance(row.id) == Some(instance.id()) {
+                tracing::debug!(
+                    acquisition = %row.id,
+                    instance = instance.slug().as_str(),
+                    "skipped the fast-start instance in the quality search"
+                );
+                continue;
+            }
+            run.run_instance(&instance).await;
+            if run.cancelled {
+                break;
+            }
+            // A user is waiting: a usable candidate from one instance is
+            // enough, and the rest of the layer is not worth the wait. Bulk
+            // work searches every instance to maximize the choice of quality.
+            if run.interactive() && run.has_usable_candidate() {
+                break;
+            }
+        }
+
+        if run.cancelled {
+            tracing::info!(acquisition = %row.id, "abandoned the search of a cancelled acquisition");
+            return Ok(SearchOutcome::Cancelled);
+        }
+
+        let plan = run.plan();
+        if plan.is_empty() {
+            let reason = if run.backend_failed {
+                FailureReason::BackendUnavailable
+            } else {
+                plan.failure().unwrap_or(FailureReason::NoCandidates)
+            };
+            if fail_when_empty && self.fast_start_can_take_over(row.id) {
+                return Ok(SearchOutcome::Hopeless(reason));
+            }
+            if fail_when_empty {
+                self.fail_acquisition(
+                    row.id,
+                    reason,
+                    Some("no candidate came out of the acquisition layer"),
+                )
+                .await?;
+            } else {
+                tracing::info!(
+                    acquisition = %row.id,
+                    reason = reason.as_str(),
+                    "a search found no candidate"
+                );
+            }
+            return Ok(SearchOutcome::Failed(reason));
+        }
+
+        self.log_search_result(row.id, &plan).await?;
+        tracing::info!(
+            acquisition = %row.id,
+            track = %track_id,
+            candidates = plan.len(),
+            "the search selected candidates"
+        );
+        let SearchPlan::Track(plan) = plan else {
+            // A track run only ever builds a track plan.
+            return Err(AcquireError::UnknownAcquisition(row.id));
+        };
+        Ok(SearchOutcome::Planned {
+            instances: run.instances,
+            plan,
+        })
+    }
+
+    /// Builds the search inputs of one track acquisition with a profile.
+    ///
+    /// # Parameters
+    ///
+    /// - `row`: the acquisition's ledger row.
+    /// - `profile`: the quality profile candidates are judged by.
+    ///
+    /// # Returns
+    ///
+    /// The selection request, the provider query and the poll interval.
+    ///
+    /// # Errors
+    ///
+    /// Returns the library, settings or database error that stopped the
+    /// read.
+    async fn track_search_inputs(
+        &self,
+        row: &AcquisitionRow,
+        profile: QualityProfile,
+    ) -> Result<(Selection, AcquisitionQuery, Duration), AcquireError> {
+        let track_id = row
+            .track_id
+            .ok_or(AcquireError::UnknownAcquisition(row.id))?;
         let track = self
             .library()
             .get_track(track_id)
@@ -189,8 +313,6 @@ impl AcquisitionOrchestrator {
         );
 
         let snapshot = self.settings().current();
-        let profile = QualityProfile::builtin(&snapshot.get(keys::ACQUISITION_QUALITY_PROFILE)?)
-            .unwrap_or_default();
         let selection = Selection::Track(SelectionRequest {
             class: RequestClass::from_priority(row.priority),
             target: MatchTarget::from_track(
@@ -222,19 +344,46 @@ impl AcquisitionOrchestrator {
             tracks: vec![wanted],
             preferred_formats: preferred_formats(&profile),
         };
+        Ok((selection, query, poll_interval))
+    }
 
-        // With no instance there is nothing to ask, and failing would cool the
-        // track down over a configuration that is about to change.
-        if !self.has_acquisition_source() {
-            tracing::info!(
-                acquisition = %row.id,
-                "a search found no acquisition source; waiting for one"
-            );
-            return Ok(SearchOutcome::AwaitingSource);
+    /// Searches only the fast-start instance for one track.
+    ///
+    /// This uses the fast-start profile, so a lossy candidate that can be
+    /// played quickly wins over a lossless one, and it does not log a search
+    /// result to the acquisition's row.
+    ///
+    /// # Parameters
+    ///
+    /// - `row`: the acquisition's ledger row.
+    /// - `instance`: the fast-start instance to ask.
+    /// - `context`: the fast-start job's context.
+    ///
+    /// # Returns
+    ///
+    /// The best candidate, or `None` when the search found nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns the library, settings or database error that stopped the
+    /// search.
+    pub(crate) async fn search_fast_start(
+        &self,
+        row: &AcquisitionRow,
+        instance: &Arc<RegistryInstance>,
+        context: &AcquisitionContext,
+    ) -> Result<Option<ScoredCandidate>, AcquireError> {
+        let profile = QualityProfile::fast_start();
+        let (selection, query, poll_interval) =
+            self.track_search_inputs(row, profile.clone()).await?;
+        let mut selection = selection;
+        if let Selection::Track(request) = &mut selection {
+            request.class = RequestClass::Interactive;
+            request.profile = profile;
         }
         let mut run = LayerSearch {
             orchestrator: self,
-            context: AcquisitionContext::new(self.staging_dir(row.id)),
+            context: context.clone(),
             query,
             granularity: Granularity::Track,
             selection,
@@ -246,63 +395,14 @@ impl AcquisitionOrchestrator {
             cancelled: false,
             stop: self.stop_signal(row.id),
         };
-        for instance in self.registry().layers(Layer::Acquisition) {
-            run.run_instance(&instance).await;
-            if run.cancelled {
-                break;
-            }
-            // A user is waiting: a usable candidate from one instance is
-            // enough, and the rest of the layer is not worth the wait. Bulk
-            // work searches every instance to maximize the choice of quality.
-            if run.interactive() && run.has_usable_candidate() {
-                break;
-            }
-        }
-
+        run.run_instance(instance).await;
         if run.cancelled {
-            tracing::info!(acquisition = %row.id, "abandoned the search of a cancelled acquisition");
-            return Ok(SearchOutcome::Cancelled);
+            return Ok(None);
         }
-
-        let plan = run.plan();
-        if plan.is_empty() {
-            let reason = if run.backend_failed {
-                FailureReason::BackendUnavailable
-            } else {
-                plan.failure().unwrap_or(FailureReason::NoCandidates)
-            };
-            if fail_when_empty {
-                self.fail_acquisition(
-                    row.id,
-                    reason,
-                    Some("no candidate came out of the acquisition layer"),
-                )
-                .await?;
-            } else {
-                tracing::info!(
-                    acquisition = %row.id,
-                    reason = reason.as_str(),
-                    "a search found no candidate"
-                );
-            }
-            return Ok(SearchOutcome::Failed(reason));
-        }
-
-        self.log_search_result(row.id, &plan).await?;
-        tracing::info!(
-            acquisition = %row.id,
-            track = %track_id,
-            candidates = plan.len(),
-            "the search selected candidates"
-        );
-        let SearchPlan::Track(plan) = plan else {
-            // A track run only ever builds a track plan.
-            return Err(AcquireError::UnknownAcquisition(row.id));
+        let SearchPlan::Track(plan) = run.plan() else {
+            return Ok(None);
         };
-        Ok(SearchOutcome::Planned {
-            instances: run.instances,
-            plan,
-        })
+        Ok(plan.attempts.into_iter().next())
     }
 
     /// Runs the search stage of an album-granular acquisition.

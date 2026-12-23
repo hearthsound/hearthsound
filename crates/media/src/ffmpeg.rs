@@ -244,12 +244,58 @@ impl FfmpegRunner {
         &self,
         args: impl IntoIterator<Item = OsString>,
     ) -> Result<FfmpegProcess, MediaError> {
+        self.spawn_with(args, std::process::Stdio::null()).await
+    }
+
+    /// Spawns ffmpeg with a piped standard input and standard output.
+    ///
+    /// Like [`FfmpegRunner::spawn`], but standard input is a pipe the caller
+    /// writes to with [`FfmpegProcess::take_stdin`].
+    ///
+    /// # Parameters
+    ///
+    /// - `args`: the argument vector, without the binary itself.
+    ///
+    /// # Returns
+    ///
+    /// The running child.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MediaError::Process`] when ffmpeg cannot be started.
+    pub async fn spawn_piped(
+        &self,
+        args: impl IntoIterator<Item = OsString>,
+    ) -> Result<FfmpegProcess, MediaError> {
+        self.spawn_with(args, std::process::Stdio::piped()).await
+    }
+
+    /// Spawns ffmpeg with the given standard input mode and piped standard
+    /// output.
+    ///
+    /// # Parameters
+    ///
+    /// - `args`: the argument vector, without the binary itself.
+    /// - `stdin`: how the child's standard input is connected.
+    ///
+    /// # Returns
+    ///
+    /// The running child.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MediaError::Process`] when ffmpeg cannot be started.
+    async fn spawn_with(
+        &self,
+        args: impl IntoIterator<Item = OsString>,
+        stdin: std::process::Stdio,
+    ) -> Result<FfmpegProcess, MediaError> {
         let args: Vec<OsString> = args.into_iter().collect();
         let guard = self.inner.budget.acquire().await;
         let program = self.binary_display();
         let mut child = Command::new(&self.inner.binary)
             .args(&args)
-            .stdin(std::process::Stdio::null())
+            .stdin(stdin)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true)
@@ -260,6 +306,7 @@ impl FfmpegRunner {
                 message: source.to_string(),
             })?;
         let pid = child.id();
+        let stdin = child.stdin.take();
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         tracing::debug!(
@@ -278,6 +325,7 @@ impl FfmpegRunner {
         });
         Ok(FfmpegProcess {
             inner: Some(ProcessInner { child, guard }),
+            stdin,
             stdout,
             stderr_task,
             pid,
@@ -302,6 +350,7 @@ impl FfmpegRunner {
 pub struct FfmpegProcess {
     /// The child and its permit, taken out when the process is dropped.
     inner: Option<ProcessInner>,
+    stdin: Option<tokio::process::ChildStdin>,
     stdout: Option<ChildStdout>,
     stderr_task: Option<tokio::task::JoinHandle<()>>,
     pid: Option<u32>,
@@ -333,9 +382,18 @@ impl FfmpegProcess {
     ///
     /// # Returns
     ///
-    /// The pipe, or `None` when it was already taken.
+    /// The pipe, or `None` when it was already taken or was not piped.
     pub fn take_stdout(&mut self) -> Option<ChildStdout> {
         self.stdout.take()
+    }
+
+    /// Takes the child's standard input.
+    ///
+    /// # Returns
+    ///
+    /// The pipe, or `None` when it was already taken or was not piped.
+    pub fn take_stdin(&mut self) -> Option<tokio::process::ChildStdin> {
+        self.stdin.take()
     }
 
     /// Waits for the child to exit.

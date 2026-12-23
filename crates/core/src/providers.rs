@@ -767,7 +767,13 @@ pub enum DownloadState {
     /// it reports one.
     Queued(Option<u32>),
     /// The download is transferring bytes.
-    Running(Progress),
+    Running {
+        /// How far the download has got.
+        progress: Progress,
+        /// The file the download is writing, already playable from its start;
+        /// it only grows.
+        progressive_file: Option<OutputFile>,
+    },
     /// The download finished; the files it produced.
     Complete(Vec<OutputFile>),
     /// The download failed; the backend's reason.

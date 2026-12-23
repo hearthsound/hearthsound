@@ -162,6 +162,9 @@ pub struct AcquisitionUpdated {
     /// a client say so instead of showing a search that never starts.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub awaiting_source: bool,
+    /// Whether a fast-start file is playable now.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fast_start: bool,
     /// Why the acquisition is waiting for a source, when it is parked.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub park_reason: Option<ParkReason>,
@@ -772,6 +775,7 @@ mod tests {
                 instance: Some("slskd".to_owned()),
                 failure_reason: None,
                 awaiting_source: false,
+                fast_start: false,
                 park_reason: None,
             }),
             ServerEvent::TrackAvailability(TrackAvailability {
@@ -877,6 +881,7 @@ mod tests {
             instance: Some("slskd".to_owned()),
             failure_reason: None,
             awaiting_source: false,
+            fast_start: false,
             park_reason: None,
         });
         assert_eq!(
@@ -908,6 +913,7 @@ mod tests {
             instance: None,
             failure_reason: Some(FailureReason::NoCandidates),
             awaiting_source: false,
+            fast_start: false,
             park_reason: None,
         });
         let value = serde_json::to_value(&event).unwrap();
@@ -930,6 +936,7 @@ mod tests {
             instance: None,
             failure_reason: None,
             awaiting_source: true,
+            fast_start: false,
             park_reason: Some(ParkReason::SourceUnavailable),
         });
         let value = serde_json::to_value(&event).unwrap();

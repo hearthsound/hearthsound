@@ -25,7 +25,7 @@ use uuid::Uuid;
 use wasmtime::Engine;
 use wasmtime::component::{Component, HasSelf, Linker};
 
-use crate::api::{v4, v5};
+use crate::api::{v4, v5, v6};
 use crate::archive::PluginArchive;
 use crate::engine::PluginEngine;
 use crate::error::{HostError, InstallError};
@@ -134,13 +134,17 @@ impl PluginHost {
 
         let mut linker = Linker::new(engine.engine());
         wasmtime_wasi::p2::add_to_linker_async(&mut linker).map_err(HostError::Engine)?;
-        // One linker serves both API versions: an interface's instance name
-        // carries its version, so the two import sets never collide.
+        // One linker serves every API version: an interface's instance name
+        // carries its version, so the import sets never collide.
         v4::bindings::imports::HostImports::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| {
             state
         })
         .map_err(HostError::Engine)?;
         v5::bindings::imports::HostImports::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| {
+            state
+        })
+        .map_err(HostError::Engine)?;
+        v6::bindings::imports::HostImports::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| {
             state
         })
         .map_err(HostError::Engine)?;
@@ -401,7 +405,7 @@ impl PluginHost {
     ///
     /// The returned provider owns a pool of guest stores for one instance; each
     /// call borrows a store, runs under the instance's deadline, and is returned
-    /// to the pool when the guest answers. Both hosted plugin API versions are
+    /// to the pool when the guest answers. Every hosted plugin API version is
     /// supported: the adapter the plugin's manifest names is the one used.
     ///
     /// # Parameters
@@ -437,6 +441,15 @@ impl PluginHost {
                 let (pool, _process) =
                     self.store_pool::<v5::bindings::CatalogProvider>(plugin, &instance)?;
                 Ok(Arc::new(v5::catalog::WasmCatalogProvider::new(
+                    pool,
+                    plugin.manifest().id.clone(),
+                    instance.slug,
+                )))
+            }
+            ApiVersion::V0_6 => {
+                let (pool, _process) =
+                    self.store_pool::<v6::bindings::CatalogProvider>(plugin, &instance)?;
+                Ok(Arc::new(v6::catalog::WasmCatalogProvider::new(
                     pool,
                     plugin.manifest().id.clone(),
                     instance.slug,
@@ -483,6 +496,15 @@ impl PluginHost {
                     instance.slug,
                 )))
             }
+            ApiVersion::V0_6 => {
+                let (pool, _process) =
+                    self.store_pool::<v6::bindings::MetadataProvider>(plugin, &instance)?;
+                Ok(Arc::new(v6::metadata::WasmMetadataProvider::new(
+                    pool,
+                    plugin.manifest().id.clone(),
+                    instance.slug,
+                )))
+            }
         }
     }
 
@@ -519,6 +541,15 @@ impl PluginHost {
                 let (pool, _process) =
                     self.store_pool::<v5::bindings::ArtworkProvider>(plugin, &instance)?;
                 Ok(Arc::new(v5::artwork::WasmArtworkProvider::new(
+                    pool,
+                    plugin.manifest().id.clone(),
+                    instance.slug,
+                )))
+            }
+            ApiVersion::V0_6 => {
+                let (pool, _process) =
+                    self.store_pool::<v6::bindings::ArtworkProvider>(plugin, &instance)?;
+                Ok(Arc::new(v6::artwork::WasmArtworkProvider::new(
                     pool,
                     plugin.manifest().id.clone(),
                     instance.slug,
@@ -567,6 +598,16 @@ impl PluginHost {
                     instance.slug,
                 )))
             }
+            ApiVersion::V0_6 => {
+                let (pool, process) =
+                    self.store_pool::<v6::bindings::AcquisitionProvider>(plugin, &instance)?;
+                Ok(Arc::new(v6::acquisition::WasmAcquisitionProvider::new(
+                    pool,
+                    process,
+                    plugin.manifest().id.clone(),
+                    instance.slug,
+                )))
+            }
         }
     }
 
@@ -603,6 +644,15 @@ impl PluginHost {
                 let (pool, _process) =
                     self.store_pool::<v5::bindings::VerificationProvider>(plugin, &instance)?;
                 Ok(Arc::new(v5::verification::WasmVerificationProvider::new(
+                    pool,
+                    plugin.manifest().id.clone(),
+                    instance.slug,
+                )))
+            }
+            ApiVersion::V0_6 => {
+                let (pool, _process) =
+                    self.store_pool::<v6::bindings::VerificationProvider>(plugin, &instance)?;
+                Ok(Arc::new(v6::verification::WasmVerificationProvider::new(
                     pool,
                     plugin.manifest().id.clone(),
                     instance.slug,
@@ -649,6 +699,15 @@ impl PluginHost {
                     instance.slug,
                 )))
             }
+            ApiVersion::V0_6 => {
+                let (pool, _process) =
+                    self.store_pool::<v6::bindings::ScrobbleProvider>(plugin, &instance)?;
+                Ok(Arc::new(v6::scrobble::WasmScrobbleProvider::new(
+                    pool,
+                    plugin.manifest().id.clone(),
+                    instance.slug,
+                )))
+            }
         }
     }
 
@@ -685,6 +744,15 @@ impl PluginHost {
                 let (pool, _process) =
                     self.store_pool::<v5::bindings::DiscoveryProvider>(plugin, &instance)?;
                 Ok(Arc::new(v5::discovery::WasmDiscoveryProvider::new(
+                    pool,
+                    plugin.manifest().id.clone(),
+                    instance.slug,
+                )))
+            }
+            ApiVersion::V0_6 => {
+                let (pool, _process) =
+                    self.store_pool::<v6::bindings::DiscoveryProvider>(plugin, &instance)?;
+                Ok(Arc::new(v6::discovery::WasmDiscoveryProvider::new(
                     pool,
                     plugin.manifest().id.clone(),
                     instance.slug,
@@ -728,6 +796,15 @@ impl PluginHost {
                 let (pool, _process) =
                     self.store_pool::<v5::bindings::AccountLinkProvider>(plugin, &instance)?;
                 Ok(Arc::new(v5::account_link::WasmAccountLinkProvider::new(
+                    pool,
+                    plugin.manifest().id.clone(),
+                    instance.slug,
+                )))
+            }
+            ApiVersion::V0_6 => {
+                let (pool, _process) =
+                    self.store_pool::<v6::bindings::AccountLinkProvider>(plugin, &instance)?;
+                Ok(Arc::new(v6::account_link::WasmAccountLinkProvider::new(
                     pool,
                     plugin.manifest().id.clone(),
                     instance.slug,
@@ -1104,23 +1181,44 @@ fn ensure_instantiable(
             (ApiVersion::V0_5, Layer::Catalog) => {
                 v5::bindings::CatalogProviderPre::new(pre).map_err(incompatible)?;
             }
+            (ApiVersion::V0_6, Layer::Catalog) => {
+                v6::bindings::CatalogProviderPre::new(pre).map_err(incompatible)?;
+            }
             (ApiVersion::V0_5, Layer::Metadata) => {
                 v5::bindings::MetadataProviderPre::new(pre).map_err(incompatible)?;
+            }
+            (ApiVersion::V0_6, Layer::Metadata) => {
+                v6::bindings::MetadataProviderPre::new(pre).map_err(incompatible)?;
             }
             (ApiVersion::V0_5, Layer::Acquisition) => {
                 v5::bindings::AcquisitionProviderPre::new(pre).map_err(incompatible)?;
             }
+            (ApiVersion::V0_6, Layer::Acquisition) => {
+                v6::bindings::AcquisitionProviderPre::new(pre).map_err(incompatible)?;
+            }
             (ApiVersion::V0_5, Layer::Artwork) => {
                 v5::bindings::ArtworkProviderPre::new(pre).map_err(incompatible)?;
+            }
+            (ApiVersion::V0_6, Layer::Artwork) => {
+                v6::bindings::ArtworkProviderPre::new(pre).map_err(incompatible)?;
             }
             (ApiVersion::V0_5, Layer::Verification) => {
                 v5::bindings::VerificationProviderPre::new(pre).map_err(incompatible)?;
             }
+            (ApiVersion::V0_6, Layer::Verification) => {
+                v6::bindings::VerificationProviderPre::new(pre).map_err(incompatible)?;
+            }
             (ApiVersion::V0_5, Layer::Scrobble) => {
                 v5::bindings::ScrobbleProviderPre::new(pre).map_err(incompatible)?;
             }
+            (ApiVersion::V0_6, Layer::Scrobble) => {
+                v6::bindings::ScrobbleProviderPre::new(pre).map_err(incompatible)?;
+            }
             (ApiVersion::V0_5, Layer::Discovery) => {
                 v5::bindings::DiscoveryProviderPre::new(pre).map_err(incompatible)?;
+            }
+            (ApiVersion::V0_6, Layer::Discovery) => {
+                v6::bindings::DiscoveryProviderPre::new(pre).map_err(incompatible)?;
             }
             (_, other) => return Err(InstallError::UnsupportedCapability(*other)),
         }
@@ -1134,6 +1232,9 @@ fn ensure_instantiable(
             }
             ApiVersion::V0_5 => {
                 v5::bindings::AccountLinkProviderPre::new(pre).map_err(incompatible)?;
+            }
+            ApiVersion::V0_6 => {
+                v6::bindings::AccountLinkProviderPre::new(pre).map_err(incompatible)?;
             }
         }
     }

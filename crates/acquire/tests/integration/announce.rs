@@ -25,6 +25,7 @@ fn snapshot(id: Uuid, state: AcquisitionState) -> AcquisitionProgress {
         failure_reason: None,
         awaiting_source: false,
         park_reason: None,
+        fast_start: false,
         file: None,
         requested_by: None,
     }
