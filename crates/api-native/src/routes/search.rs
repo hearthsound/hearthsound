@@ -60,6 +60,9 @@ pub struct SearchView {
     /// The continuation of the one kind the request narrowed to, when more of
     /// its hits remain; `null` otherwise.
     pub next_cursor: Option<String>,
+    /// Whether the catalog sources were asked and none answered in time, so
+    /// the hits are the library's alone and the search is worth repeating.
+    pub incomplete: bool,
 }
 
 /// Answers `GET /search`: one query across the library and the catalog.
@@ -114,6 +117,7 @@ pub async fn search(
             albums: Vec::new(),
             tracks: Vec::new(),
             next_cursor: None,
+            incomplete: false,
         }));
     }
     let answer = state
@@ -191,6 +195,7 @@ pub async fn search(
             })
             .collect(),
         next_cursor,
+        incomplete: answer.incomplete,
     }))
 }
 

@@ -6987,7 +6987,8 @@
         "required": [
           "artists",
           "albums",
-          "tracks"
+          "tracks",
+          "incomplete"
         ],
         "properties": {
           "albums": {
@@ -7003,6 +7004,10 @@
               "$ref": "#/components/schemas/ArtistSummary"
             },
             "description": "Matching artists, best first."
+          },
+          "incomplete": {
+            "type": "boolean",
+            "description": "Whether the catalog sources were asked and none answered in time, so\nthe hits are the library's alone and the search is worth repeating."
           },
           "nextCursor": {
             "type": [

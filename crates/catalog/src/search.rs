@@ -40,6 +40,10 @@ pub struct SearchAnswer {
     pub albums: Vec<AlbumRef>,
     /// Matching tracks, best first.
     pub tracks: Vec<TrackRef>,
+    /// Whether catalog instances were asked and none answered - each failed
+    /// or ran out of its slice of the deadline - so the answer holds the
+    /// library's hits alone and may miss what a catalog would have found.
+    pub incomplete: bool,
 }
 
 /// The services a search needs.
@@ -75,6 +79,10 @@ impl SearchService {
 
     /// Searches the library and, when it is enabled, the catalog layer.
     ///
+    /// Every hit carries what a result row shows: a track its credited
+    /// artists, its album's title and whether a cover is stored; an album its
+    /// primary artist and cover; an artist its portrait.
+    ///
     /// # Parameters
     ///
     /// - `user`: the listener whose library is searched.
@@ -91,6 +99,59 @@ impl SearchService {
     ///
     /// Returns [`CatalogError`] when a read or write fails.
     pub async fn search(
+        &self,
+        user: Uuid,
+        text: &str,
+        kinds: &[EntityKind],
+        limit: u32,
+        offset: u32,
+    ) -> Result<SearchAnswer, CatalogError> {
+        let answer = self.search_rows(user, text, kinds, limit, offset).await?;
+        self.hydrate(answer).await
+    }
+
+    /// Fills each hit of an answer with the facts a result row shows.
+    ///
+    /// # Parameters
+    ///
+    /// - `answer`: the hits as the library and the catalog named them.
+    ///
+    /// # Returns
+    ///
+    /// The same hits in the same order, with artists, album titles and cover
+    /// flags read from the stored rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError`] when a read fails.
+    async fn hydrate(&self, answer: SearchAnswer) -> Result<SearchAnswer, CatalogError> {
+        let mut connection = self.database.readers().acquire().await?;
+        let mut hydrated = SearchAnswer {
+            incomplete: answer.incomplete,
+            ..SearchAnswer::default()
+        };
+        for hit in answer.artists {
+            let has_image =
+                crate::views::has_image(&mut connection, EntityKind::Artist, hit.artist.id.uuid())
+                    .await?;
+            hydrated.artists.push(ArtistRef { has_image, ..hit });
+        }
+        for hit in answer.albums {
+            hydrated
+                .albums
+                .push(crate::views::album_ref(&mut connection, hit.album).await?);
+        }
+        for hit in answer.tracks {
+            hydrated
+                .tracks
+                .push(crate::views::track_ref(&mut connection, hit.track).await?);
+        }
+        Ok(hydrated)
+    }
+
+    /// Collects the library's and the catalog's hits for a search, without the
+    /// facts [`SearchService::hydrate`] adds.
+    async fn search_rows(
         &self,
         user: Uuid,
         text: &str,
@@ -240,6 +301,7 @@ impl SearchService {
                 refusals = ?refusals,
                 "no catalog instance answered a search; answering the library alone"
             );
+            answer.incomplete = true;
         }
         Ok(answer)
     }

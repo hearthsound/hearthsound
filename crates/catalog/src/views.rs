@@ -628,7 +628,7 @@ fn links_of(artist: &Artist) -> Vec<Link> {
 }
 
 /// Reports whether an entity has a stored image.
-async fn has_image(
+pub(crate) async fn has_image(
     conn: &mut sqlx::SqliteConnection,
     kind: EntityKind,
     entity: Uuid,
@@ -651,7 +651,7 @@ async fn has_image(
 }
 
 /// Builds a track reference from a stored track.
-async fn track_ref(
+pub(crate) async fn track_ref(
     conn: &mut sqlx::SqliteConnection,
     track: Track,
 ) -> Result<TrackRef, CatalogError> {
@@ -907,7 +907,7 @@ async fn discography(
 }
 
 /// Builds an album reference, with its primary artist.
-async fn album_ref(
+pub(crate) async fn album_ref(
     conn: &mut sqlx::SqliteConnection,
     album: Album,
 ) -> Result<AlbumRef, CatalogError> {
