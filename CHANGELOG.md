@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] - 2026-12-23
+
+Quick starts no longer use up the source's hourly searches, a song you press play on goes first, and failed fetches say what really went wrong.
+
+### Added
+
+- Each listener can turn on preparing every song in a list (Account > Playback); by default only the song you point at is prepared for a quick start.
+- `acquisition.search_timeout_secs` (60 s) gives a source's search its own time limit, so a slow source finishes its widened searches instead of being cut off.
+
+### Changed
+
+- Every search, including quick-start preparation, counts against the source's hourly limit. Preparation is skipped once the hour's searches are used up, a song you press play on never waits for it, and the song you point at is prepared before any listed one.
+- Update the yt-dlp plugin to 0.4.1, whose background downloads offer opus again, and the slskd plugin to 0.3.1, which searches remastered and deluxe titles without their edition tags first.
+
+### Fixed
+
+- Background downloads of songs only YouTube has no longer fail with "no source meets the quality profile".
+- A failed fetch names the real reason a source's copies were not used, such as the quality profile's minimum with the copy's format and bitrate, and how many copies were skipped after earlier failed downloads.
+- When every copy fails, the message says how many did not match the song and how many failed to download, and a fresh search still follows copies that were rejected by their fingerprint.
+
 ## [0.3.1] - 2026-12-23
 
 Fast-start fixes: songs on screen start in about a second, more uploads are recognized, and a song that cannot be fetched says why.

@@ -17,6 +17,6 @@
 # the published asset.
 
 [web_client]
-version = "0.5.1"
-url = "https://github.com/hearthsound/hearthsound-web/releases/download/v0.5.1/hearthsound-web-0.5.1.zip"
-sha256 = "2365bda36abae3c04ad8cd9c28fd3e06d90a45e7ce142d54f5d74e878d0f641c"
+version = "0.5.2"
+url = "https://github.com/hearthsound/hearthsound-web/releases/download/v0.5.2/hearthsound-web-0.5.2.zip"
+sha256 = "eb518a449d485b840671d477d6a02dd5514cdf00d991a19bc3d5a7d3fea0dd49"
