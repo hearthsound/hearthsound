@@ -300,6 +300,12 @@ async fn unstarring_deletes_the_file_when_the_unpin_action_is_delete() {
 
     patch_settings(&fixture, json!({ "storage.unpin_action": "delete" })).await;
     star(&fixture, "id", &id).await;
+    // A pass that ran before the setting changed may have demoted the
+    // then-unpinned file into the cache; one pass with the star in place
+    // (passes never overlap) settles it back in the library root, so the
+    // unstar below starts from a pinned library file.
+    fixture.services.maintainer().run_once().await.unwrap();
+    assert_eq!(stored_in(&fixture, track).await, [StorageClass::Library]);
     let unstarred = subsonic(
         fixture
             .get(&format!(
