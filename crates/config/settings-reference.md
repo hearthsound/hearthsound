@@ -68,6 +68,13 @@ Each setting is read by env > file > database > default.
 | `library.confirm_folder_removal` | true | Whether removing a music folder asks first and names the likes and playlist entries it takes with it |
 | `library.save_folder` | empty | Scanned folder saved music is written into; empty keeps it in the managed library | yes |
 
+## lyrics
+
+| Key | Default | Meaning | Constraint | User |
+|---|---|---|---|---|
+| `lyrics.timeout_ms` | 5000 | Deadline for one lyrics-layer lookup, in milliseconds | 500..=60000 |
+| `lyrics.retry_after_hours` | 168 | Hours before a track no lyrics instance knew is asked about again | 1..=8760 |
+
 ## metadata
 
 | Key | Default | Meaning | Constraint | User |

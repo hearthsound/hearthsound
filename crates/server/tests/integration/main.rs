@@ -13,6 +13,7 @@ mod events;
 mod health;
 mod images;
 mod log_redaction;
+mod lyrics;
 mod me_providers;
 mod multi_user;
 mod native;

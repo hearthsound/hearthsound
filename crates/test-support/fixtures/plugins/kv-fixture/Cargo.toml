@@ -11,6 +11,6 @@ repository = "https://github.com/hearthsound/hearthsound"
 crate-type = ["cdylib"]
 
 [dependencies]
-hearthsound-plugin = { git = "https://github.com/hearthsound/plugin-sdk", tag = "v0.6.0" }
+hearthsound-plugin = { git = "https://github.com/hearthsound/plugin-sdk", tag = "v0.7.0" }
 
 [workspace]

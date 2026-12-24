@@ -23,6 +23,7 @@ use hearthsound_db::Database;
 use hearthsound_jobs::JobQueue;
 use hearthsound_library::StorageRoots;
 use hearthsound_library::scan::LibraryScanner;
+use hearthsound_lyrics::LyricsService;
 use hearthsound_media::FfmpegRunner;
 use hearthsound_plugin_host::ProviderRegistry;
 
@@ -76,6 +77,11 @@ struct Inner {
     /// suggestions. Without one they answer the same empty or local-only shapes
     /// a server with no discovery instance answers.
     discovery: Option<Arc<DiscoveryService>>,
+    /// The lyrics service, when the composition root has one.
+    ///
+    /// `getLyricsBySongId` and `getLyrics` answer from it. Without one they
+    /// answer an empty lyrics list.
+    lyrics: Option<Arc<LyricsService>>,
 }
 
 impl std::fmt::Debug for Inner {
@@ -110,6 +116,7 @@ impl std::fmt::Debug for Inner {
                 "discovery",
                 &self.discovery.as_ref().map(|_| "DiscoveryService"),
             )
+            .field("lyrics", &self.lyrics.as_ref().map(|_| "LyricsService"))
             .finish()
     }
 }
@@ -181,6 +188,7 @@ impl SubsonicState {
                 scanner: None,
                 jobs: None,
                 discovery: None,
+                lyrics: None,
             }),
         }
     }
@@ -215,6 +223,7 @@ impl SubsonicState {
                 scanner: self.inner.scanner.clone(),
                 jobs: self.inner.jobs.clone(),
                 discovery: self.inner.discovery.clone(),
+                lyrics: self.inner.lyrics.clone(),
             }),
         }
     }
@@ -249,6 +258,7 @@ impl SubsonicState {
                 scanner: self.inner.scanner.clone(),
                 jobs: self.inner.jobs.clone(),
                 discovery: self.inner.discovery.clone(),
+                lyrics: self.inner.lyrics.clone(),
             }),
         }
     }
@@ -287,6 +297,7 @@ impl SubsonicState {
                 scanner: self.inner.scanner.clone(),
                 jobs: self.inner.jobs.clone(),
                 discovery: self.inner.discovery.clone(),
+                lyrics: self.inner.lyrics.clone(),
             }),
         }
     }
@@ -324,6 +335,7 @@ impl SubsonicState {
                 scanner: self.inner.scanner.clone(),
                 jobs: self.inner.jobs.clone(),
                 discovery: self.inner.discovery.clone(),
+                lyrics: self.inner.lyrics.clone(),
             }),
         }
     }
@@ -358,6 +370,7 @@ impl SubsonicState {
                 scanner: self.inner.scanner.clone(),
                 jobs: self.inner.jobs.clone(),
                 discovery: self.inner.discovery.clone(),
+                lyrics: self.inner.lyrics.clone(),
             }),
         }
     }
@@ -392,6 +405,41 @@ impl SubsonicState {
                 scanner: self.inner.scanner.clone(),
                 jobs: self.inner.jobs.clone(),
                 discovery: Some(discovery),
+                lyrics: self.inner.lyrics.clone(),
+            }),
+        }
+    }
+
+    /// Sets the lyrics service the lyrics endpoints answer from.
+    ///
+    /// # Parameters
+    ///
+    /// - `lyrics`: the service built over the same database, settings,
+    ///   provider registry and storage roots the rest of the server uses.
+    ///
+    /// # Returns
+    ///
+    /// The state, sharing everything else with the state it was called on.
+    pub fn with_lyrics(self, lyrics: Arc<LyricsService>) -> SubsonicState {
+        SubsonicState {
+            inner: Arc::new(Inner {
+                database: Arc::clone(&self.inner.database),
+                sessions: self.inner.sessions.clone(),
+                settings: self.inner.settings.clone(),
+                user_settings: self.inner.user_settings.clone(),
+                catalog: Arc::clone(&self.inner.catalog),
+                activity: Arc::clone(&self.inner.activity),
+                stream: self.inner.stream.clone(),
+                ffmpeg: Arc::clone(&self.inner.ffmpeg),
+                authenticator: Arc::clone(&self.inner.authenticator),
+                prefetch: self.inner.prefetch.clone(),
+                acquisitions: self.inner.acquisitions.clone(),
+                registry: self.inner.registry.clone(),
+                trusted_proxies: Arc::clone(&self.inner.trusted_proxies),
+                scanner: self.inner.scanner.clone(),
+                jobs: self.inner.jobs.clone(),
+                discovery: self.inner.discovery.clone(),
+                lyrics: Some(lyrics),
             }),
         }
     }
@@ -489,6 +537,7 @@ impl SubsonicState {
                 scanner: Some(scanner),
                 jobs: Some(jobs),
                 discovery: self.inner.discovery.clone(),
+                lyrics: self.inner.lyrics.clone(),
             }),
         }
     }
@@ -532,6 +581,14 @@ impl SubsonicState {
     /// server with no discovery instance still shows what the indexer stored.
     pub fn discovery(&self) -> Option<&DiscoveryService> {
         self.inner.discovery.as_deref()
+    }
+
+    /// Returns the lyrics service, when the composition root has one.
+    ///
+    /// `getLyricsBySongId` and `getLyrics` answer from it; without one they
+    /// answer an empty lyrics list.
+    pub fn lyrics(&self) -> Option<&LyricsService> {
+        self.inner.lyrics.as_deref()
     }
 
     /// Returns the activity service.

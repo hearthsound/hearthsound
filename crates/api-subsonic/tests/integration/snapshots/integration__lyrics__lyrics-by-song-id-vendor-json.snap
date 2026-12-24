@@ -1,0 +1,5 @@
+---
+source: crates/api-subsonic/tests/integration/lyrics.rs
+expression: json.body.clone()
+---
+{"subsonic-response":{"status":"ok","version":"1.16.1","type":"hearthsound","serverVersion":"0.6.0","openSubsonic":true,"lyricsList":{"structuredLyrics":[{"displayArtist":"The Cardinals","displayTitle":"Zero","lang":"und","synced":true,"line":[{"start":1000,"value":"First line"},{"start":3000,"value":"Second line"}],"hearthsound":{"source":"01 - Zero.lrc","sourceKind":"sidecar"}}]}}}

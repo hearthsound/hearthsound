@@ -74,11 +74,12 @@ mod tests {
         for id in [
             "app.hearthsound.deezer",
             "app.hearthsound.listenbrainz",
+            "app.hearthsound.lrclib",
             "app.hearthsound.musicbrainz",
             "app.hearthsound.slskd",
         ] {
             assert!(ids.contains(&id.to_owned()), "{id} is pinned: {ids:?}");
         }
-        assert_eq!(ids.len(), 4, "the lock file pins four plugins: {ids:?}");
+        assert_eq!(ids.len(), 5, "the lock file pins five plugins: {ids:?}");
     }
 }

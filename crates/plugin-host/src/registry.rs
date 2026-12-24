@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 use hearthsound_config::secret::SecretBox;
 use hearthsound_core::providers::{
     AccountLinkProvider, AcquisitionProvider, ArtworkProvider, CatalogProvider, DiscoveryProvider,
-    MetadataProvider, ScrobbleProvider, VerificationProvider,
+    LyricsProvider, MetadataProvider, ScrobbleProvider, VerificationProvider,
 };
 use hearthsound_core::{Layer, ProviderError, Slug};
 
@@ -50,6 +50,7 @@ pub struct RegistryInstance {
     verification: Option<Arc<dyn VerificationProvider>>,
     scrobble: Option<Arc<dyn ScrobbleProvider>>,
     discovery: Option<Arc<dyn DiscoveryProvider>>,
+    lyrics: Option<Arc<dyn LyricsProvider>>,
     account_link: Option<Arc<dyn AccountLinkProvider>>,
 }
 
@@ -122,6 +123,11 @@ impl RegistryInstance {
     /// discovery.
     pub fn discovery(&self) -> Option<&Arc<dyn DiscoveryProvider>> {
         self.discovery.as_ref()
+    }
+
+    /// Returns the lyrics provider of this instance, when it provides lyrics.
+    pub fn lyrics(&self) -> Option<&Arc<dyn LyricsProvider>> {
+        self.lyrics.as_ref()
     }
 
     /// Returns the account-link provider of this instance, when its component
@@ -234,6 +240,7 @@ impl std::fmt::Debug for RegistryInstance {
                     self.verification.is_some(),
                     self.scrobble.is_some(),
                     self.discovery.is_some(),
+                    self.lyrics.is_some(),
                     self.account_link.is_some(),
                 ),
             )
@@ -727,6 +734,9 @@ impl ProviderRegistry {
         if let Some(provider) = instance.discovery() {
             return Some(provider.health().await);
         }
+        if let Some(provider) = instance.lyrics() {
+            return Some(provider.health().await);
+        }
         if let Some(provider) = instance.account_link() {
             return Some(provider.health().await);
         }
@@ -812,6 +822,7 @@ impl ProviderRegistry {
         let mut verification = None;
         let mut scrobble = None;
         let mut discovery = None;
+        let mut lyrics = None;
         for layer in layers {
             match layer {
                 Layer::Catalog => {
@@ -863,6 +874,13 @@ impl ProviderRegistry {
                             .map_err(|error| error.to_string())?,
                     );
                 }
+                Layer::Lyrics => {
+                    lyrics = Some(
+                        self.host
+                            .lyrics_provider(&component, instance.clone())
+                            .map_err(|error| error.to_string())?,
+                    );
+                }
                 other => {
                     return Err(format!("this server cannot host `{other}` plugins yet"));
                 }
@@ -895,6 +913,7 @@ impl ProviderRegistry {
             verification,
             scrobble,
             discovery,
+            lyrics,
             account_link,
         })
     }

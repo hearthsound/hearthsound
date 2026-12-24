@@ -1,7 +1,7 @@
 //! Integration tests for plugins built for older plugin APIs.
 //!
-//! The host loads `hearthsound:plugin@0.6.0`, `0.5.0` and `0.4.0` at the same
-//! time. These tests drive each frozen path end to end: the plugin installs,
+//! The host loads `hearthsound:plugin@0.7.0`, `0.6.0`, `0.5.0` and `0.4.0` at
+//! the same time. These tests drive each frozen path end to end: the plugin installs,
 //! the registry builds it into a catalog provider, and a search crosses the
 //! boundary through that version's adapters.
 
@@ -19,7 +19,9 @@ use hearthsound_plugin_host::manifest::ApiVersion;
 use hearthsound_plugin_host::{
     InstanceService, InstanceSpec, PluginHost, PluginRepository, PluginSource, ProviderRegistry,
 };
-use hearthsound_test_support::{LEGACY_CATALOG, LEGACY_CATALOG_V5, fixture_plugin};
+use hearthsound_test_support::{
+    LEGACY_CATALOG, LEGACY_CATALOG_V5, LEGACY_CATALOG_V6, fixture_plugin,
+};
 use serde_json::json;
 
 /// The id the legacy catalog fixture declares.
@@ -27,6 +29,9 @@ const LEGACY_ID: &str = "com.example.legacy-catalog";
 
 /// The id the 0.5 catalog fixture declares.
 const LEGACY_V5_ID: &str = "com.example.legacy-catalog-v5";
+
+/// The id the 0.6 catalog fixture declares.
+const LEGACY_V6_ID: &str = "com.example.legacy-catalog-v6";
 
 fn settings() -> Arc<SettingsStore> {
     Arc::new(
@@ -138,6 +143,17 @@ async fn a_v5_legacy_plugin_serves_a_catalog_search() {
         LEGACY_V5_ID,
         ApiVersion::V0_5,
         "hearthsound:plugin@0.5.0",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_v6_legacy_plugin_serves_a_catalog_search() {
+    a_legacy_plugin_serves_a_catalog_search(
+        LEGACY_CATALOG_V6,
+        LEGACY_V6_ID,
+        ApiVersion::V0_6,
+        "hearthsound:plugin@0.6.0",
     )
     .await;
 }

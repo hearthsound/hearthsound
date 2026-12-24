@@ -19,12 +19,13 @@ const SERVER_FOLDER: (i64, &str) = (2, "Server");
 /// An extension is listed here only once the endpoint or the fields it promises
 /// are implemented, because advertising an extension that does nothing is worse
 /// for a client than omitting it.
-const EXTENSIONS: [(&str, &[i64]); 8] = [
+const EXTENSIONS: [(&str, &[i64]); 9] = [
     ("apiKeyAuthentication", &[1]),
     ("formPost", &[1]),
     ("hearthsound", &[1]),
     ("indexBasedQueue", &[1]),
     ("playbackReport", &[1]),
+    ("songLyrics", &[1, 2]),
     ("topSongsByArtistId", &[1]),
     ("transcodeOffset", &[1]),
     ("transcoding", &[1]),

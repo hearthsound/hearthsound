@@ -35,7 +35,7 @@ pub enum Layer {
     Scrobble,
     /// Recommendations and similar-artist discovery.
     Discovery,
-    /// Lyrics lookup.
+    /// Lyrics lookup, synced or plain.
     Lyrics,
     /// Importing playlists from an external service.
     PlaylistImport,

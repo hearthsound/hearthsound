@@ -17,6 +17,7 @@ mod http_catalog;
 mod install;
 mod kv;
 mod legacy;
+mod lyrics_provider;
 mod metadata_provider;
 mod plugin_log;
 mod protection;

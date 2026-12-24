@@ -1,0 +1,5 @@
+---
+source: crates/api-subsonic/tests/integration/lyrics.rs
+expression: json.body.clone()
+---
+{"subsonic-response":{"status":"ok","version":"1.16.1","type":"hearthsound","serverVersion":"0.6.0","openSubsonic":true,"lyricsList":{"structuredLyrics":[{"displayArtist":"The Cardinals","displayTitle":"Zero","lang":"eng","synced":true,"line":[{"start":1000,"value":"Fixture line"},{"start":3000,"value":"Second line"}],"kind":"main","cueLine":[{"index":0,"start":1000,"value":"Fixture line","cue":[{"start":1000,"byteStart":0,"byteEnd":7,"value":"Fixture "},{"start":1500,"byteStart":8,"byteEnd":11,"value":"line"}]}]}]}}}

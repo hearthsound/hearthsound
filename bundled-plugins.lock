@@ -32,6 +32,12 @@ url = "https://github.com/hearthsound/plugin-listenbrainz/releases/download/v0.3
 sha256 = "e83bff7862aeac292733c13943dad30f2ac05108c9ca1397c3352b123b4e9aa1"
 
 [[plugin]]
+id = "app.hearthsound.lrclib"
+version = "0.1.0"
+url = "https://github.com/hearthsound/plugin-lrclib/releases/download/v0.1.0/app.hearthsound.lrclib-0.1.0.hsplugin"
+sha256 = "1ad2e4a552af4f9ce3f0bf7a7afb08bedbc4df84819e56b700c07dfd79c4c290"
+
+[[plugin]]
 id = "app.hearthsound.musicbrainz"
 version = "0.5.4"
 url = "https://github.com/hearthsound/plugin-musicbrainz/releases/download/v0.5.4/app.hearthsound.musicbrainz-0.5.4.hsplugin"

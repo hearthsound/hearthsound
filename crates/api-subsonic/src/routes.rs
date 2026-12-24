@@ -201,6 +201,12 @@ pub fn routes() -> Router<SubsonicState> {
         "hsGetLibraryCounts",
         endpoints::hs_get_library_counts,
     );
+    let router = register(
+        router,
+        "getLyricsBySongId",
+        endpoints::get_lyrics_by_song_id,
+    );
+    let router = register(router, "getLyrics", endpoints::get_lyrics);
     router.route(NOT_FOUND_PATH, get(not_found).post(not_found))
 }
 

@@ -22,6 +22,7 @@ pub mod hs_library;
 pub mod hs_queue;
 pub mod hs_server;
 pub mod info;
+pub mod lyrics;
 pub mod now_playing;
 pub mod play_queue;
 pub mod playlists;
@@ -56,6 +57,7 @@ pub use hs_library::{
 pub use hs_queue::hs_set_queue;
 pub use hs_server::hs_get_server_info;
 pub use info::{get_album_info, get_album_info_2, get_artist_info, get_artist_info_2};
+pub use lyrics::{get_lyrics, get_lyrics_by_song_id};
 pub use now_playing::get_now_playing;
 pub use play_queue::{
     get_play_queue, get_play_queue_by_index, save_play_queue, save_play_queue_by_index,

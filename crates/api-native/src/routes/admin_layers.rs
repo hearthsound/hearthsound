@@ -281,6 +281,7 @@ mod tests {
             ("verification", Layer::Verification),
             ("scrobble", Layer::Scrobble),
             ("discovery", Layer::Discovery),
+            ("lyrics", Layer::Lyrics),
         ] {
             assert_eq!(hostable_layer(name).unwrap(), layer);
         }
@@ -291,9 +292,9 @@ mod tests {
 
         // A layer of the architecture the host has no adapter for is refused
         // with the same answer.
-        let problem = hostable_layer("lyrics").unwrap_err();
+        let problem = hostable_layer("playlist-import").unwrap_err();
         assert_eq!(problem.status, 422);
-        assert!(problem.detail.unwrap().contains("lyrics"));
+        assert!(problem.detail.unwrap().contains("playlist-import"));
     }
 
     #[test]

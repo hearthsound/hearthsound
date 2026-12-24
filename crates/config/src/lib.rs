@@ -543,6 +543,12 @@ pub mod keys {
     pub const UPGRADES_INCLUDE_CACHED: SettingKey<bool> =
         SettingKey::new("upgrades.include_cached");
 
+    /// Deadline for one lyrics-layer lookup, in milliseconds.
+    pub const LYRICS_TIMEOUT_MS: SettingKey<i64> = SettingKey::new("lyrics.timeout_ms");
+    /// Hours before a track no lyrics instance knew is asked about again.
+    pub const LYRICS_RETRY_AFTER_HOURS: SettingKey<i64> =
+        SettingKey::new("lyrics.retry_after_hours");
+
     /// Cap on concurrent ffmpeg transcode processes.
     pub const STREAM_MAX_CONCURRENT_TRANSCODES: SettingKey<i64> =
         SettingKey::new("stream.max_concurrent_transcodes");
@@ -1115,6 +1121,21 @@ impl SettingsRegistry {
                     SettingKind::Bool,
                     SettingValue::Bool(false),
                     "Whether unpinned cached tracks are upgraded too",
+                ),
+                def(
+                    keys::LYRICS_TIMEOUT_MS,
+                    SettingKind::Integer {
+                        min: 500,
+                        max: 60_000,
+                    },
+                    SettingValue::Integer(5_000),
+                    "Deadline for one lyrics-layer lookup, in milliseconds",
+                ),
+                def(
+                    keys::LYRICS_RETRY_AFTER_HOURS,
+                    SettingKind::Integer { min: 1, max: 8_760 },
+                    SettingValue::Integer(168),
+                    "Hours before a track no lyrics instance knew is asked about again",
                 ),
                 def(
                     keys::STREAM_MAX_CONCURRENT_TRANSCODES,

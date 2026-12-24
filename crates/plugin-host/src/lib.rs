@@ -1,9 +1,10 @@
 //! The WebAssembly plugin host.
 //!
 //! A Hearthsound plugin is a WebAssembly component that speaks a
-//! `hearthsound:plugin` API package: `hearthsound:plugin@0.6.0`, the newest one
-//! in `wit/`, with `hearthsound:plugin@0.5.0` and `hearthsound:plugin@0.4.0`
-//! still loaded from `wit/since_v0.5/` and `wit/since_v0.4/`. This crate reads plugin archives,
+//! `hearthsound:plugin` API package: `hearthsound:plugin@0.7.0`, the newest one
+//! in `wit/`, with `hearthsound:plugin@0.6.0`, `hearthsound:plugin@0.5.0` and
+//! `hearthsound:plugin@0.4.0` still loaded from `wit/since_v0.6/`,
+//! `wit/since_v0.5/` and `wit/since_v0.4/`. This crate reads plugin archives,
 //! validates that a component only imports what the host offers and only
 //! exports the interfaces its manifest declares, installs it under the data
 //! directory, and runs it inside a pool of wasmtime stores with deadlines and

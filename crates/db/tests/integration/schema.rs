@@ -411,6 +411,8 @@ async fn deleting_a_track_cleans_the_rows_that_name_it() {
          VALUES (?, 'track', x'01', 'like', 0)",
         "INSERT INTO user_ratings (user_id, entity_kind, entity_id, rating, at) \
          VALUES (?, 'track', x'01', 4, 0)",
+        "INSERT INTO lyrics (track_id, source, fingerprint, source_name, documents, instrumental, fetched_at) \
+         VALUES (x'01', 'sidecar', '1:2', '01 - Harmony.lrc', '[]', 0, 0)",
     ] {
         sqlx::query(statement)
             .bind(user.as_slice())
@@ -429,6 +431,7 @@ async fn deleting_a_track_cleans_the_rows_that_name_it() {
         ("user_library", "SELECT count(*) FROM user_library"),
         ("user_feedback", "SELECT count(*) FROM user_feedback"),
         ("user_ratings", "SELECT count(*) FROM user_ratings"),
+        ("lyrics", "SELECT count(*) FROM lyrics"),
     ] {
         let count: i64 = sqlx::query_scalar(statement).fetch_one(pool).await.unwrap();
         assert_eq!(count, 0, "{table} kept a row for a deleted track");

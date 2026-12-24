@@ -1712,7 +1712,7 @@ mod plugin_admin {
     const DEZER_ID: &str = "app.hearthsound.deezer";
 
     /// The API version this server hosts.
-    const API: &str = "hearthsound:plugin@0.6.0";
+    const API: &str = "hearthsound:plugin@0.7.0";
 
     /// The path an index document is served at in these tests.
     const INDEX_PATH: &str = "/v1/index.json";
@@ -3614,6 +3614,7 @@ mod provider_admin {
                 { "layer": "verification", "instances": [] },
                 { "layer": "scrobble", "instances": [] },
                 { "layer": "discovery", "instances": [] },
+                { "layer": "lyrics", "instances": [] },
             ])
         );
         assert!(served(&fixture, Layer::Catalog).is_empty());
@@ -3724,7 +3725,7 @@ mod provider_admin {
         assert_problem(taken, StatusCode::CONFLICT, "conflict").await;
 
         // A layer this server cannot drive, and one it does not know.
-        for layer in ["lyrics", "nonsense"] {
+        for layer in ["playlist-import", "nonsense"] {
             let refused = bearer(
                 &fixture,
                 reqwest::Method::PUT,

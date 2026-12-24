@@ -1,4 +1,4 @@
-package hearthsound:plugin@0.6.0;
+package hearthsound:plugin@0.7.0;
 
 interface types {
   enum entity-kind { track, album, artist, playlist }

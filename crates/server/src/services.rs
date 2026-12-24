@@ -83,6 +83,7 @@ use hearthsound_library::scan::{LibraryScanner, SCAN_JOB_KIND, ScanJobHandler};
 use hearthsound_library::thumbnails::ThumbnailCache;
 use hearthsound_library::upload::UploadIngest;
 use hearthsound_library::watch::LibraryWatcher;
+use hearthsound_lyrics::{LyricsInstances, LyricsService};
 use hearthsound_media::FfmpegRunner;
 use hearthsound_plugin_host::instances::InstanceService;
 use hearthsound_plugin_host::{
@@ -140,6 +141,8 @@ pub struct Services {
     catalog: Arc<CatalogService>,
     /// The discovery layer over the provider registry.
     discovery: Arc<DiscoveryService>,
+    /// The lyrics service: sidecar, embedded and lyrics-layer lookups.
+    lyrics: Arc<LyricsService>,
     /// The write side of the plugin instance and layer tables.
     instances: InstanceService,
     /// The plugin tables the admin views and the repository routes read.
@@ -442,6 +445,13 @@ impl Services {
         let scrobble_deliverer = Arc::new(ScrobbleDeliverer::new(Arc::clone(&scrobble_outbox)));
         let storage_roots =
             StorageRoots::new(config.paths.library.clone(), config.paths.cache.clone());
+        let lyrics_instances: Arc<dyn LyricsInstances> = registry.clone();
+        let lyrics = Arc::new(LyricsService::new(
+            Arc::clone(&database),
+            settings.clone(),
+            lyrics_instances,
+            storage_roots.clone(),
+        ));
         let maintainer = Arc::new(StorageMaintainer::new(
             &database,
             storage_roots.clone(),
@@ -634,6 +644,7 @@ impl Services {
             registry,
             catalog,
             discovery,
+            lyrics,
             instances,
             plugin_repository: repository.clone(),
             admin,
@@ -733,6 +744,13 @@ impl Services {
     /// artists and an artist's popular tracks.
     pub fn discovery(&self) -> &Arc<DiscoveryService> {
         &self.discovery
+    }
+
+    /// Returns the lyrics service.
+    ///
+    /// `getLyricsBySongId` and `getLyrics` answer from it.
+    pub fn lyrics(&self) -> &Arc<LyricsService> {
+        &self.lyrics
     }
 
     /// Returns the plugin instance and layer service.
@@ -986,6 +1004,7 @@ impl Services {
         .with_trusted_proxies(self.trusted_proxies.clone())
         .with_scanner(Arc::clone(&self.scanner), Arc::clone(&self.queue))
         .with_discovery(Arc::clone(&self.discovery))
+        .with_lyrics(Arc::clone(&self.lyrics))
     }
 
     /// Returns the CORS layer, or `None` when cross-origin reads are denied.

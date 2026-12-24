@@ -7,11 +7,10 @@
 //! is how the registry hands callers provider handles without exposing
 //! WebAssembly anywhere outside the plugin host.
 //!
-//! The mirror covers the `catalog`, `metadata`, `artwork`, `acquisition`,
-//! `verification`, `scrobble`, `discovery` and `account-link` interfaces of
-//! `hearthsound:plugin@0.4.0`, and of the previous `0.3.0` while the host still
-//! loads it: a field only the newer package carries stays `None` for a plugin
-//! built against the older one. Acquisition is the only layer whose calls need
+//! The mirror covers the `catalog`, `metadata`, `artwork`, `lyrics`,
+//! `acquisition`, `verification`, `scrobble`, `discovery` and `account-link`
+//! interfaces of the hosted plugin packages: a field only the newer package
+//! carries stays absent for a plugin built against an older one. Acquisition is the only layer whose calls need
 //! host state beyond the provider's own configuration: its downloads land in a
 //! per-job staging directory, so every call carries an [`AcquisitionContext`].
 
@@ -622,6 +621,123 @@ pub trait ArtworkProvider: ProviderLifecycle {
     ///
     /// Returns [`ProviderError`] when the lookup could not be performed.
     async fn find_artwork(&self, subject: &ArtworkSubject) -> Result<Vec<Image>, ProviderError>;
+}
+
+/// What the server knows about a track whose lyrics are wanted.
+///
+/// The request carries the names and identifiers a lyrics provider matches on;
+/// it never carries audio, because the provider works from metadata alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LyricsRequest {
+    /// The track title.
+    pub title: String,
+    /// The track's artist names in credit order.
+    pub artists: Vec<String>,
+    /// The album title, when the track has one.
+    pub album: Option<String>,
+    /// The track's duration in milliseconds, when known.
+    pub duration_ms: Option<u32>,
+    /// Identifiers the server knows for the track: `("isrc", ...)`,
+    /// `("mb-recording", ...)`, or a provider's own namespace.
+    pub ids: Vec<ExternalId>,
+}
+
+/// How a lyrics document's text is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LyricsFormat {
+    /// LRC: `[mm:ss.xx]` line times, optional `<mm:ss.xx>` word times,
+    /// `[offset:]` and `[la:]` tags.
+    Lrc,
+    /// Plain text: one lyric line per text line, a blank line between verses.
+    Plain,
+}
+
+/// What a lyrics document holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LyricsKind {
+    /// The track's own lyrics.
+    Main,
+    /// A translation of the main lyrics into another language.
+    Translation,
+    /// A pronunciation guide for the main lyrics.
+    Pronunciation,
+}
+
+impl LyricsKind {
+    /// Returns the stable wire name of this kind.
+    ///
+    /// The name is the lowercase form used in the lyrics cache and the
+    /// OpenSubsonic `kind` member.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use hearthsound_core::providers::LyricsKind;
+    ///
+    /// assert_eq!(LyricsKind::Main.as_str(), "main");
+    /// assert_eq!(LyricsKind::Pronunciation.as_str(), "pronunciation");
+    /// ```
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            LyricsKind::Main => "main",
+            LyricsKind::Translation => "translation",
+            LyricsKind::Pronunciation => "pronunciation",
+        }
+    }
+}
+
+/// One lyrics document from a provider.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LyricsDocument {
+    /// How the text is written.
+    pub format: LyricsFormat,
+    /// The document's text.
+    pub text: String,
+    /// What the document holds.
+    pub kind: LyricsKind,
+    /// ISO 639 language code, when the source names one.
+    pub language: Option<String>,
+}
+
+/// What a lyrics provider knows about a track's lyrics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LyricsAnswer {
+    /// The documents, best first.
+    pub documents: Vec<LyricsDocument>,
+    /// True when the provider knows the track has no lyrics; `documents` is
+    /// then empty.
+    pub instrumental: bool,
+}
+
+/// What a lyrics provider can do.
+///
+/// A provider answers the lyrics a track has from the metadata the server
+/// holds; parsing the returned text into timed lines is the server's work, so
+/// every lyrics source produces the same structure.
+#[async_trait]
+pub trait LyricsProvider: ProviderLifecycle {
+    /// Returns the track's lyrics, or none when the provider does not know the
+    /// track.
+    ///
+    /// # Parameters
+    ///
+    /// - `request`: the track whose lyrics are wanted.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(Some(answer))` when the provider knows the track, including an
+    /// answer that marks it instrumental; `Ok(None)` when the provider does not
+    /// know it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProviderError`] when the lookup could not be performed.
+    async fn find_lyrics(
+        &self,
+        request: &LyricsRequest,
+    ) -> Result<Option<LyricsAnswer>, ProviderError>;
 }
 
 /// What an acquisition provider can do.

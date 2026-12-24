@@ -1,4 +1,4 @@
-package hearthsound:plugin@0.6.0;
+package hearthsound:plugin@0.7.0;
 
 world base {
   import host-log;
@@ -10,6 +10,7 @@ world base {
 world catalog-provider { include base; export catalog; }
 world metadata-provider { include base; export metadata; }
 world artwork-provider { include base; export artwork; }
+world lyrics-provider { include base; export lyrics; }
 world acquisition-provider { include base; import host-files; export acquisition; }
 world process-acquisition-provider { include acquisition-provider; import host-process; }
 world verification-provider { include base; export verification; }

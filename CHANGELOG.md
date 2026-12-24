@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-23
+
+Songs now show synced or plain lyrics in the web client's Now Playing view, from an `.lrc` file beside the audio, embedded tags or the LRCLIB plugin.
+
+### Added
+
+- Synced and unsynced lyrics in Now Playing: the current line follows playback, the source is named under the lyrics, and the Lyrics | Queue switch appears when a song has lyrics.
+- OpenSubsonic lyrics support: `getLyricsBySongId` (songLyrics v1 and v2, with word-level cues) and legacy `getLyrics`.
+- Lyrics sources in order: a sidecar `.lrc` file, embedded lyrics tags (SYLT/USLT/LYRICS), then lyrics plugins assigned to the new `lyrics` layer; the LRCLIB plugin is pinned for the setup wizard and listed in the official index.
+- Plugin API 0.7.0 with the `lyrics` interface; components built for 0.7.0, 0.6.0, 0.5.0 and 0.4.0 load side by side.
+- Settings `lyrics.timeout_ms` and `lyrics.retry_after_hours`.
+
+### Changed
+
+- A Home shelf that is still loading shows its real title and link above its placeholder cards.
+
 ## [0.5.0] - 2026-12-23
 
 A nightly pass now improves stored songs that are below the quality profile's cutoff.

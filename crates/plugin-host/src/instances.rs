@@ -683,6 +683,10 @@ impl InstanceService {
                 let provider = self.host.artwork_provider(plugin, instance.clone())?;
                 provider.validate_config(config).await
             }
+            Layer::Lyrics => {
+                let provider = self.host.lyrics_provider(plugin, instance.clone())?;
+                provider.validate_config(config).await
+            }
             Layer::Verification => {
                 let provider = self.host.verification_provider(plugin, instance.clone())?;
                 provider.validate_config(config).await

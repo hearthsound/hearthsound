@@ -948,7 +948,7 @@ fn metadata_index(archive_url: &str, archive: &[u8]) -> String {
             "official": false,
             "versions": [{
                 "version": "0.1.0",
-                "api": "hearthsound:plugin@0.6.0",
+                "api": "hearthsound:plugin@0.7.0",
                 "url": archive_url,
                 "sha256": sha256,
                 "size": archive.len(),

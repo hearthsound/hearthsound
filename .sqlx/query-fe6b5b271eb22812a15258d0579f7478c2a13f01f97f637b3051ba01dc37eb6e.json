@@ -1,0 +1,74 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT fingerprint, source_name, documents, instrumental, fetched_at FROM lyrics WHERE track_id = ? AND source = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "fingerprint",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "lyrics",
+            "name": "fingerprint"
+          }
+        }
+      },
+      {
+        "name": "source_name",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "lyrics",
+            "name": "source_name"
+          }
+        }
+      },
+      {
+        "name": "documents",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "lyrics",
+            "name": "documents"
+          }
+        }
+      },
+      {
+        "name": "instrumental",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "lyrics",
+            "name": "instrumental"
+          }
+        }
+      },
+      {
+        "name": "fetched_at",
+        "ordinal": 4,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "lyrics",
+            "name": "fetched_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "fe6b5b271eb22812a15258d0579f7478c2a13f01f97f637b3051ba01dc37eb6e"
+}

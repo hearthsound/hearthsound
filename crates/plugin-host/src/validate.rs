@@ -37,7 +37,7 @@ fn lifecycle_interface(api: ApiVersion) -> String {
 ///
 /// Every other layer's manifest validates but its component is refused, because
 /// the host has no adapter to call it through.
-pub const HOSTED_LAYERS: [Layer; 7] = [
+pub const HOSTED_LAYERS: [Layer; 8] = [
     Layer::Catalog,
     Layer::Metadata,
     Layer::Acquisition,
@@ -45,6 +45,7 @@ pub const HOSTED_LAYERS: [Layer; 7] = [
     Layer::Verification,
     Layer::Scrobble,
     Layer::Discovery,
+    Layer::Lyrics,
 ];
 
 /// The interface a plugin examines for account linking.
@@ -140,6 +141,7 @@ pub fn validate(
             "metadata" => exported_layers.push(Layer::Metadata),
             "acquisition" => exported_layers.push(Layer::Acquisition),
             "artwork" => exported_layers.push(Layer::Artwork),
+            "lyrics" => exported_layers.push(Layer::Lyrics),
             "verification" => exported_layers.push(Layer::Verification),
             "scrobble" => exported_layers.push(Layer::Scrobble),
             "discovery" => exported_layers.push(Layer::Discovery),

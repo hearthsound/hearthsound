@@ -22,6 +22,7 @@ mod hs_library;
 mod hs_queue;
 mod hs_server;
 mod info;
+mod lyrics;
 mod now_playing;
 mod play_queue;
 mod playlists;

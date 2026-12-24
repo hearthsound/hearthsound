@@ -1,0 +1,51 @@
+package hearthsound:plugin@0.7.0;
+
+/// Song lyrics, synced or plain.
+interface lyrics {
+  use types.{id-pair, provider-error};
+
+  /// The track whose lyrics are wanted.
+  record lyrics-request {
+    /// The track title.
+    title: string,
+    /// The track's artist names in credit order.
+    artists: list<string>,
+    /// The album title, when the track has one.
+    album: option<string>,
+    /// The track's duration in milliseconds, when known.
+    duration-ms: option<u32>,
+    /// Identifiers the server knows for the track: ("isrc", ...), ("mb-recording", ...), or a provider's own namespace.
+    ids: list<id-pair>,
+  }
+
+  /// How a document's text is written.
+  enum lyrics-format {
+    /// LRC: `[mm:ss.xx]` line times, optional `<mm:ss.xx>` word times, `[offset:]` and `[la:]` tags.
+    lrc,
+    /// Plain text: one lyric line per text line, a blank line between verses.
+    plain,
+  }
+
+  /// What a document holds.
+  enum lyrics-kind { main, translation, pronunciation }
+
+  /// One lyrics document.
+  record lyrics-document {
+    format: lyrics-format,
+    text: string,
+    kind: lyrics-kind,
+    /// ISO 639 language code, when the source names one.
+    language: option<string>,
+  }
+
+  /// What the provider knows about a track's lyrics.
+  record lyrics-answer {
+    /// The documents, best first.
+    documents: list<lyrics-document>,
+    /// True when the provider knows the track has no lyrics; `documents` is then empty.
+    instrumental: bool,
+  }
+
+  /// Returns the track's lyrics, or none when the provider does not know the track.
+  find-lyrics: func(request: lyrics-request) -> result<option<lyrics-answer>, provider-error>;
+}

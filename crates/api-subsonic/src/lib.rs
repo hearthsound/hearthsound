@@ -74,7 +74,7 @@
 //! |---|---|
 //! | `ping` | liveness within the protocol |
 //! | `getLicense` | always valid, because Hearthsound has no license tiers |
-//! | `getOpenSubsonicExtensions` | public, no credentials; advertises `apiKeyAuthentication` 1 and `formPost` 1 |
+//! | `getOpenSubsonicExtensions` | public, no credentials; advertises `apiKeyAuthentication` 1, `formPost` 1 and `songLyrics` 1 and 2 |
 //! | `tokenInfo` | the user an API key belongs to |
 //! | `getMusicFolders` | the personal library, and the server view for administrators |
 //! | `jukeboxControl` | error 0: this server has no jukebox |
@@ -122,6 +122,8 @@
 //! | `getArtist` | one artist with its albums |
 //! | `getAlbum` | one album with its songs |
 //! | `getSong` | one song |
+//! | `getLyricsBySongId` | the track's lyrics: `structuredLyrics` from sidecar, embedded tags or the lyrics layer; `enhanced=true` adds `kind` and `cueLine` |
+//! | `getLyrics` | the legacy lyrics lookup by title and artist |
 //! | `getAlbumList` | the albums in scope as folders, in any of the album list orders |
 //! | `getAlbumList2` | the same albums as `AlbumID3`, in any of the album list orders |
 //! | `search2` | the same matches as `search3`, in the older response shape |
@@ -210,9 +212,10 @@ mod vendor;
 pub use auth::{BinaryCall, Call, JsonCall, forbidden};
 pub use endpoints::{
     get_album, get_album_list, get_album_list_2, get_artist, get_artists, get_bookmarks,
-    get_cover_art, get_genres, get_indexes, get_license, get_music_directory, get_music_folders,
-    get_open_subsonic_extensions, get_random_songs, get_song, get_songs_by_genre, ping, scrobble,
-    search2, search3, star, stream, token_info, unstar,
+    get_cover_art, get_genres, get_indexes, get_license, get_lyrics, get_lyrics_by_song_id,
+    get_music_directory, get_music_folders, get_open_subsonic_extensions, get_random_songs,
+    get_song, get_songs_by_genre, ping, scrobble, search2, search3, star, stream, token_info,
+    unstar,
 };
 pub use params::{MAX_FORM_BODY_BYTES, Params, ParamsRejection};
 pub use response::{

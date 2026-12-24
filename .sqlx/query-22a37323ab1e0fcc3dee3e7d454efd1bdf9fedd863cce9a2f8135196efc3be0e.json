@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO lyrics (track_id, source, fingerprint, source_name, documents, instrumental, fetched_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (track_id, source) DO UPDATE SET fingerprint = excluded.fingerprint, source_name = excluded.source_name, documents = excluded.documents, instrumental = excluded.instrumental, fetched_at = excluded.fetched_at",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 7
+    },
+    "nullable": []
+  },
+  "hash": "22a37323ab1e0fcc3dee3e7d454efd1bdf9fedd863cce9a2f8135196efc3be0e"
+}

@@ -4,6 +4,7 @@
 //! way in and out of the server: [`probe`] reads a file's container, codec,
 //! technical properties, and tags; [`verify_decodes`] proves that a file
 //! decodes from end to end; [`extract_picture`] pulls embedded art out;
+//! [`read_lyrics`] reads lyrics embedded in a file's tags,
 //! [`write_tags`] writes the server's tag set back into a file,
 //! [`write_sidecar_cover`] writes cover art beside it, and [`FfmpegRunner`]
 //! runs every ffmpeg child under one concurrency budget.
@@ -38,6 +39,7 @@ mod error;
 pub mod ffmpeg;
 pub mod fingerprint;
 pub mod handoff;
+pub mod lyrics;
 pub mod probe;
 pub mod tags;
 pub mod transcode;
@@ -46,6 +48,7 @@ pub use align::{Alignment, align_at, align_files, correlate};
 pub use error::MediaError;
 pub use ffmpeg::{FfmpegProcess, FfmpegRunner};
 pub use fingerprint::{Fingerprint, fingerprint};
+pub use lyrics::{EmbeddedLyrics, EmbeddedText, read_lyrics};
 pub use probe::{
     Codec, Container, DecodeBackend, DecodeReport, ProbeResult, extract_picture, probe,
     verify_decodes,

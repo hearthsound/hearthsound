@@ -84,12 +84,18 @@ pub const SCROBBLE_FIXTURE: &str = "com.example.scrobble-fixture-0.1.0.hsplugin"
 /// The archive file name of the verification fixture.
 pub const VERIFICATION_FIXTURE: &str = "com.example.verification-fixture-0.1.0.hsplugin";
 
+/// The archive file name of the lyrics fixture.
+pub const LYRICS_FIXTURE: &str = "com.example.lyrics-fixture-0.1.0.hsplugin";
+
 /// The archive file name of the legacy catalog fixture, built for the previous
 /// plugin API.
 pub const LEGACY_CATALOG: &str = "com.example.legacy-catalog-0.1.0.hsplugin";
 
 /// The archive file name of the catalog fixture built for plugin API 0.5.0.
 pub const LEGACY_CATALOG_V5: &str = "com.example.legacy-catalog-v5-0.1.0.hsplugin";
+
+/// The archive file name of the catalog fixture built for plugin API 0.6.0.
+pub const LEGACY_CATALOG_V6: &str = "com.example.legacy-catalog-v6-0.1.0.hsplugin";
 
 /// The archive file name of the key-value fixture, whose search reports a
 /// `host-kv` read.

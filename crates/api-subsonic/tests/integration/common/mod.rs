@@ -32,6 +32,7 @@ use hearthsound_library::scan::LibraryScanner;
 use hearthsound_library::{
     AlbumInput, ArtistCredit, LibraryRepository, ScannedMediaFile, StorageRoots, TrackInput,
 };
+use hearthsound_lyrics::{LyricsInstance, LyricsInstances, LyricsService};
 use hearthsound_media::FfmpegRunner;
 use hearthsound_plugin_host::{
     InstanceService, InstanceSpec, PluginHost, PluginRepository, PluginSource, ProviderRegistry,
@@ -74,6 +75,18 @@ pub const SNAPSHOT_FILTERS: [(&str, &str); 1] = [(
 pub mod artwork;
 pub mod seed;
 
+/// A lyrics-instance list with no instances.
+///
+/// The common fixture's lyrics endpoints read local sidecars and embedded tags
+/// only; a test that needs a plugin instance builds its own state.
+struct NoLyricsInstances;
+
+impl LyricsInstances for NoLyricsInstances {
+    fn lyrics_instances(&self) -> Vec<LyricsInstance> {
+        Vec::new()
+    }
+}
+
 /// A migrated temporary database with one account and its credentials.
 pub struct Fixture {
     /// Keeps the temporary directory alive.
@@ -94,6 +107,8 @@ pub struct Fixture {
     pub catalog: Arc<CatalogService>,
     /// The discovery layer the suggestion endpoints ask.
     pub discovery: Arc<DiscoveryService>,
+    /// The lyrics service the lyrics endpoints answer from.
+    pub lyrics: Arc<LyricsService>,
     /// The event bus the acquisition layer publishes on.
     pub events: Arc<EventBus>,
     /// The managed storage roots the state resolves stored files against.
@@ -214,6 +229,12 @@ impl Fixture {
             catalog.resolver().clone(),
         ));
         let activity = Arc::new(ActivityService::new(&database));
+        let lyrics = Arc::new(LyricsService::new(
+            Arc::clone(&database),
+            settings.clone(),
+            Arc::new(NoLyricsInstances),
+            roots.clone(),
+        ));
         let state = SubsonicState::new(
             Arc::clone(&database),
             hearthsound_auth::Sessions::new(&database),
@@ -227,7 +248,8 @@ impl Fixture {
         // The registry the catalog layer resolves instances through, so the
         // vendor endpoints report the layers this fixture enabled.
         .with_registry(Arc::clone(&registry))
-        .with_discovery(Arc::clone(&discovery));
+        .with_discovery(Arc::clone(&discovery))
+        .with_lyrics(Arc::clone(&lyrics));
         let state = match pending {
             Some(pending) => state.with_pending_source(pending),
             None => state,
@@ -252,6 +274,7 @@ impl Fixture {
             state,
             catalog,
             discovery,
+            lyrics,
             events,
             roots,
             ffmpeg,

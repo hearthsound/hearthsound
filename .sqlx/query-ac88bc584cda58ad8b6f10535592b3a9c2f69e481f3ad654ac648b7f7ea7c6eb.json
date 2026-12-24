@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id FROM tracks WHERE title = ? COLLATE NOCASE AND (? IS NULL OR display_artist = ? COLLATE NOCASE) ORDER BY EXISTS (SELECT 1 FROM media_files m WHERE m.track_id = tracks.id) DESC, created_at ASC LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "id",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "tracks",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "ac88bc584cda58ad8b6f10535592b3a9c2f69e481f3ad654ac648b7f7ea7c6eb"
+}
