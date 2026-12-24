@@ -535,6 +535,12 @@ impl Services {
                 settings.clone(),
             )),
         );
+        runner.register(
+            crate::upgrades::UPGRADE_JOB_KIND,
+            Arc::new(crate::upgrades::UpgradeJobHandler::new(Arc::clone(
+                &orchestrator,
+            ))),
+        );
         let runner = Arc::new(runner);
 
         let watcher = Arc::new(LibraryWatcher::new(
@@ -594,6 +600,7 @@ impl Services {
         scheduler
             .upsert(ScheduleSpec::system(INDEX_PRUNE_JOB_KIND, INDEX_PRUNE_CRON))
             .await?;
+        crate::upgrades::sync_upgrade_schedule(&scheduler, &settings.current()).await;
 
         // The first check of a process runs here rather than on the next tick,
         // so a server that was down for a week looks for plugin updates as soon
@@ -859,6 +866,14 @@ impl Services {
     /// Returns the cron scheduler.
     pub fn scheduler(&self) -> &Arc<Scheduler> {
         &self.scheduler
+    }
+
+    /// Re-applies `upgrades.schedule` to the cron scheduler.
+    ///
+    /// An invalid expression is logged and leaves the previous schedule in
+    /// place.
+    pub async fn sync_upgrade_schedule(&self) {
+        crate::upgrades::sync_upgrade_schedule(&self.scheduler, &self.settings.current()).await;
     }
 
     /// Returns the activity service.

@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT COUNT(*) FROM acquisitions WHERE priority = 'upgrade' AND state NOT IN ('completed', 'failed', 'cancelled')",
+  "describe": {
+    "columns": [
+      {
+        "name": "COUNT(*)",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "2d5072338ee4e016c06befe8c9c613106b6a349c8f7e70b121e50847ecf493d6"
+}

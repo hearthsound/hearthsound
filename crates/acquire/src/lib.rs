@@ -60,6 +60,7 @@ pub mod save_folder;
 pub mod score;
 pub mod search;
 pub mod select;
+pub mod upgrade;
 
 pub use error::AcquireError;
 

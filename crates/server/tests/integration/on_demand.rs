@@ -60,10 +60,10 @@ pub(crate) const FIRST_REL_PATH: &str =
 ///
 /// The catalog fixture's tracks claim 180 seconds, and verification refuses a
 /// file whose duration is more than five seconds away from the track's.
-const AUDIO_SECONDS: f64 = 180.0;
+pub(crate) const AUDIO_SECONDS: f64 = 180.0;
 
 /// The duration of the fixture's tracks, in milliseconds.
-const TRACK_MS: u64 = 180_000;
+pub(crate) const TRACK_MS: u64 = 180_000;
 
 /// The International Standard Recording Code the first track is given.
 ///

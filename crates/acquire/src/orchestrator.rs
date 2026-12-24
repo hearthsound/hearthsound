@@ -1373,7 +1373,7 @@ impl AcquisitionOrchestrator {
     /// # Errors
     ///
     /// Returns the ledger error when the park cannot be written.
-    async fn park_while_unsourced(
+    pub(crate) async fn park_while_unsourced(
         &self,
         conn: &mut SqliteConnection,
         new: &NewAcquisition,
@@ -1417,7 +1417,7 @@ impl AcquisitionOrchestrator {
     /// # Errors
     ///
     /// Returns the ledger error when the failure cannot be written.
-    async fn fail_unstageable(
+    pub(crate) async fn fail_unstageable(
         &self,
         id: Uuid,
         track_ids: &[EntityId],
@@ -2698,6 +2698,8 @@ impl AcquisitionOrchestrator {
     /// `acquisition.unavailable_cooldown_hours`, which stops a track nobody can
     /// find from making every client retry hit the backends again;
     /// [`FailureReason::cools_down`] is the only place that policy lives.
+    /// An `upgrade` acquisition never cools the track down and never changes
+    /// its availability, because the track's stored file is still playable.
     ///
     /// # Parameters
     ///
@@ -2746,7 +2748,10 @@ impl AcquisitionOrchestrator {
                 )
                 .await;
         }
-        let unavailable_until = if reason.cools_down() {
+        // A failed quality upgrade never cools down or hides the track: the
+        // track is still playable through its stored file.
+        let upgrade = row.priority == Priority::Upgrade;
+        let unavailable_until = if !upgrade && reason.cools_down() {
             let cooldown_hours = self
                 .inner
                 .settings
@@ -2763,7 +2768,7 @@ impl AcquisitionOrchestrator {
 
         let mut tx = self.inner.database.writer().begin().await?;
         repo::fail(&mut tx, id, reason, detail).await?;
-        if let Some(track_id) = row.track_id {
+        if !upgrade && let Some(track_id) = row.track_id {
             hearthsound_library::tracks::set_track_availability(
                 &mut tx,
                 track_id,
@@ -2779,7 +2784,7 @@ impl AcquisitionOrchestrator {
         progress.failure_reason = Some(reason);
         progress.failure_detail = detail.map(str::to_owned);
         self.announce(&progress);
-        if let Some(track_id) = row.track_id {
+        if !upgrade && let Some(track_id) = row.track_id {
             self.publish_availability(track_id, Availability::Unavailable, None);
         }
         self.release_staging(id).await;
@@ -2888,6 +2893,15 @@ impl AcquisitionOrchestrator {
                 state: row.state,
             });
         };
+        if row.priority == Priority::Upgrade {
+            return Ok(match self.request_upgrade(track_id).await? {
+                crate::upgrade::UpgradeOutcome::Started(handle) => AcquireOutcome::Started(handle),
+                crate::upgrade::UpgradeOutcome::Busy
+                | crate::upgrade::UpgradeOutcome::NotNeeded => {
+                    AcquireOutcome::AlreadyAvailable { track_id }
+                }
+            });
+        }
         let request = AcquireRequest::new(track_id, row.priority, row.reason)
             .with_requested_by(requested_by)
             .with_can_acquire(can_acquire)
@@ -3385,7 +3399,7 @@ impl AcquisitionOrchestrator {
     /// - `failure_reason`: the acquisition's failure reason, when it failed.
     /// - `requested_by`: the user the acquisition was requested for, or `None`
     ///   when the server requested it.
-    fn attach(
+    pub(crate) fn attach(
         &self,
         id: Uuid,
         track_id: Option<EntityId>,
@@ -3677,7 +3691,7 @@ impl AcquisitionOrchestrator {
     }
 
     /// Wakes the scheduler.
-    fn notify_work(&self) {
+    pub(crate) fn notify_work(&self) {
         self.inner.notify.notify_one();
     }
 }

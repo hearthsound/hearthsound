@@ -205,6 +205,9 @@ pub struct TrackUpgraded {
     /// exactly or the offset is unknown.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub align_offset_ms: Option<i64>,
+    /// The MIME type of the replacement file, as `/rest/stream` serves it raw.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
 }
 
 /// The payload of a `library.changed` event.
@@ -796,6 +799,7 @@ mod tests {
                 track_id: "tr_01jgn00000e008000000000001".to_owned(),
                 quality: QualityTier::LosslessHires,
                 align_offset_ms: Some(-120),
+                content_type: Some("audio/flac".to_owned()),
             }),
             ServerEvent::LibraryChanged(LibraryChanged {
                 entity_kind: EntityKind::Track,
@@ -876,6 +880,19 @@ mod tests {
             assert!(value["data"].is_object(), "{event:?} has no data object");
             assert_eq!(serde_json::from_value::<ServerEvent>(value).unwrap(), event);
         }
+    }
+
+    #[test]
+    fn track_upgraded_carries_the_replacement_content_type() {
+        let event = ServerEvent::TrackUpgraded(TrackUpgraded {
+            track_id: "tr_01jgn00000e008000000000001".to_owned(),
+            quality: QualityTier::Lossless,
+            align_offset_ms: None,
+            content_type: Some("audio/flac".to_owned()),
+        });
+        let value = serde_json::to_value(&event).unwrap();
+        assert_eq!(value["data"]["contentType"], "audio/flac");
+        assert!(value["data"].get("alignOffsetMs").is_none());
     }
 
     #[test]

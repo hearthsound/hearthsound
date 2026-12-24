@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT t.id FROM tracks t JOIN media_files mf ON mf.track_id = t.id AND mf.is_preferred = 1 LEFT JOIN track_retention tr ON tr.track_id = t.id WHERE t.availability IN ('local', 'cached') AND (COALESCE(tr.pinned, 0) = 1 OR (? = 1 AND t.availability = 'cached')) AND (? = 0 OR mf.lossless IS NOT 1) AND NOT EXISTS (SELECT 1 FROM acquisitions a WHERE a.track_id = t.id AND a.state NOT IN ('completed', 'failed', 'cancelled')) ORDER BY (SELECT MAX(a.created_at) FROM acquisitions a WHERE a.track_id = t.id AND a.priority = 'upgrade') IS NOT NULL, (SELECT MAX(a.created_at) FROM acquisitions a WHERE a.track_id = t.id AND a.priority = 'upgrade'), t.id LIMIT ? OFFSET ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "id",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "tracks",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "f9a4063d9c4191d0835142541a1dd2b6b11c4671a635e104319fcdf316ec9438"
+}

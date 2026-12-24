@@ -101,4 +101,13 @@ pub enum AcquireError {
         /// The state the caller tried to move it to.
         to: AcquisitionState,
     },
+    /// A quality upgrade downloaded a file that is no better than the stored
+    /// one, so the stored file stays in place.
+    #[error("the downloaded file ({downloaded}) is no better than the stored one ({stored})")]
+    NotAnUpgrade {
+        /// The tier of the stored file, or `unknown quality`.
+        stored: String,
+        /// The tier of the downloaded file, or `unknown quality`.
+        downloaded: String,
+    },
 }

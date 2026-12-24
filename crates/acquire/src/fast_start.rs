@@ -1222,6 +1222,13 @@ impl AcquisitionOrchestrator {
         let orchestrator = self.clone();
         let session_clone = Arc::clone(&session);
         let destination = destination.to_path_buf();
+        let content_type = destination
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .map(|extension| {
+                hearthsound_library::query::content_type_for(&extension.to_ascii_lowercase())
+                    .to_owned()
+            });
         let handle = tokio::spawn(async move {
             let ffmpeg = Arc::clone(orchestrator.ffmpeg());
             match hearthsound_media::align_files(&ffmpeg, &playable, &destination).await {
@@ -1244,6 +1251,7 @@ impl AcquisitionOrchestrator {
                                 track_id: track_id.to_string(),
                                 quality: tier,
                                 align_offset_ms: Some(alignment.offset_ms),
+                                content_type: content_type.clone(),
                             }));
                     }
                 }

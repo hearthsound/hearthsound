@@ -141,6 +141,14 @@ pub async fn patch_settings(
         } else {
             Some(setting_value(def, value)?)
         };
+        if key == keys::UPGRADES_SCHEDULE.name()
+            && let Some(SettingValue::String(cron)) = &value
+            && let Err(error) = hearthsound_jobs::next_cron_run(cron, 0)
+        {
+            return Err(Problem::invalid_request(format!(
+                "`upgrades.schedule` is not a valid cron expression: {error}"
+            )));
+        }
         if key == keys::LIBRARY_SAVE_FOLDER.name()
             && let Some(SettingValue::String(folder)) = &value
             && !folder.is_empty()

@@ -83,6 +83,12 @@ async fn set(context: &Context, args: SetSettingArgs) -> anyhow::Result<()> {
         .def(&args.key)
         .with_context(|| format!("setting `{}` is not registered", args.key))?;
     let value = parse_value(def.kind, &args.value)?;
+    if def.key == hearthsound_config::keys::UPGRADES_SCHEDULE.name()
+        && let SettingValue::String(cron) = &value
+        && let Err(error) = hearthsound_jobs::next_cron_run(cron, 0)
+    {
+        bail!("`{cron}` is not a valid cron expression: {error}");
+    }
 
     context
         .settings()

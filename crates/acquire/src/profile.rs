@@ -156,6 +156,85 @@ pub fn quality_tier(file: &CandidateFile) -> Option<QualityTier> {
     }
 }
 
+/// Returns the quality tier of a stored media file.
+///
+/// The tier the scanner or the scorer stored in `quality_tier` wins. When the
+/// column is empty, the tier is recomputed from the file's format, codec,
+/// bitrate, sample rate and bit depth, the same way [`quality_tier`] scores a
+/// candidate. Opus is the one codec the container does not name, so it is
+/// passed through explicitly.
+///
+/// # Parameters
+///
+/// - `file`: the stored media file row.
+///
+/// # Returns
+///
+/// The tier, or `None` when neither the column nor the attributes decide one.
+///
+/// # Examples
+///
+/// ```
+/// use hearthsound_acquire::profile::media_file_tier;
+/// use hearthsound_core::{EntityId, IdPrefix, QualityTier, StorageClass};
+/// use hearthsound_library::model::MediaFile;
+/// use uuid::Uuid;
+///
+/// let file = MediaFile {
+///     id: Uuid::nil(),
+///     track_id: EntityId::new(IdPrefix::Track),
+///     storage: StorageClass::Library,
+///     folder_id: None,
+///     rel_path: "Artist/01 - Song.mp3".to_owned(),
+///     size: 4_000_000,
+///     mtime_ms: 0,
+///     format: Some("mp3".to_owned()),
+///     codec: None,
+///     bitrate_kbps: Some(192),
+///     sample_rate: None,
+///     bit_depth: None,
+///     channels: None,
+///     duration_ms: Some(180_000),
+///     lossless: Some(false),
+///     quality_tier: None,
+///     replaygain: None,
+///     has_embedded_art: None,
+///     added_at: 0,
+///     last_accessed_at: None,
+///     uploaded_by: None,
+///     acquisition_id: None,
+///     is_preferred: true,
+/// };
+/// assert_eq!(media_file_tier(&file), Some(QualityTier::LossyMid));
+/// ```
+pub fn media_file_tier(file: &hearthsound_library::model::MediaFile) -> Option<QualityTier> {
+    if let Some(tier) = file.quality_tier {
+        return Some(tier);
+    }
+    let format = if file.codec.as_deref() == Some("opus") {
+        Some("opus".to_owned())
+    } else {
+        file.format.clone()
+    };
+    let candidate = CandidateFile {
+        name: std::path::Path::new(&file.rel_path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .to_owned(),
+        size: None,
+        format,
+        bitrate_kbps: file
+            .bitrate_kbps
+            .and_then(|value| u32::try_from(value).ok()),
+        sample_rate: file.sample_rate.and_then(|value| u32::try_from(value).ok()),
+        bit_depth: file.bit_depth.and_then(|value| u8::try_from(value).ok()),
+        duration_ms: None,
+        track_index: None,
+    };
+    quality_tier(&candidate)
+}
+
 /// Returns the canonical format of a candidate file.
 ///
 /// # Parameters
@@ -722,6 +801,73 @@ mod tests {
             QualityProfile::lossless_preferred()
         );
         assert!(QualityProfile::builtin("no-such-profile").is_none());
+    }
+
+    /// Builds a stored media file row with the given format and attributes.
+    fn stored(
+        format: Option<&str>,
+        codec: Option<&str>,
+        bitrate_kbps: Option<i64>,
+        quality_tier_column: Option<QualityTier>,
+    ) -> hearthsound_library::model::MediaFile {
+        hearthsound_library::model::MediaFile {
+            id: uuid::Uuid::nil(),
+            track_id: hearthsound_core::EntityId::new(hearthsound_core::IdPrefix::Track),
+            storage: hearthsound_core::StorageClass::Library,
+            folder_id: None,
+            rel_path: "Artist/01 - Song.bin".to_owned(),
+            size: 1,
+            mtime_ms: 0,
+            format: format.map(str::to_owned),
+            codec: codec.map(str::to_owned),
+            bitrate_kbps,
+            sample_rate: None,
+            bit_depth: None,
+            channels: None,
+            duration_ms: None,
+            lossless: None,
+            quality_tier: quality_tier_column,
+            replaygain: None,
+            has_embedded_art: None,
+            added_at: 0,
+            last_accessed_at: None,
+            uploaded_by: None,
+            acquisition_id: None,
+            is_preferred: true,
+        }
+    }
+
+    #[test]
+    fn stored_files_get_a_tier_from_their_attributes() {
+        assert_eq!(
+            media_file_tier(&stored(Some("mp3"), None, Some(192), None)),
+            Some(QualityTier::LossyMid)
+        );
+        assert_eq!(
+            media_file_tier(&stored(Some("flac"), None, None, None)),
+            Some(QualityTier::Lossless)
+        );
+        assert_eq!(
+            media_file_tier(&stored(Some("ogg"), Some("opus"), Some(160), None)),
+            Some(QualityTier::LossyHigh)
+        );
+        assert_eq!(
+            media_file_tier(&stored(Some("wma"), None, None, None)),
+            None
+        );
+    }
+
+    #[test]
+    fn a_stored_tier_column_wins_over_the_attributes() {
+        assert_eq!(
+            media_file_tier(&stored(
+                Some("flac"),
+                None,
+                None,
+                Some(QualityTier::LossyHigh)
+            )),
+            Some(QualityTier::LossyHigh)
+        );
     }
 
     #[test]

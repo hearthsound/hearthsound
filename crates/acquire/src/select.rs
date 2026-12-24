@@ -32,7 +32,7 @@ use std::time::Duration;
 use hearthsound_core::providers::{Candidate, WantedTrack};
 use hearthsound_core::{FailureReason, Priority, QualityTier};
 
-use crate::profile::{QualityProfile, quality_tier};
+use crate::profile::{QualityProfile, quality_rank, quality_tier};
 use crate::score::{
     DEFAULT_MIN_MATCH_SCORE, MatchOutcome, MatchScore, MatchTarget, score_candidate,
 };
@@ -222,6 +222,12 @@ pub struct SelectionRequest {
     /// until the lossless one arrives, so another edit of the same song is
     /// better than nothing to play.
     pub accept_exact_names: bool,
+    /// The tier of the stored file a quality upgrade replaces.
+    ///
+    /// When set, a candidate that is not strictly better than this tier in the
+    /// absolute quality order is dropped, so an upgrade never downloads a
+    /// lateral move or a downgrade. [`None`] for every non-upgrade request.
+    pub better_than: Option<QualityTier>,
 }
 
 impl SelectionRequest {
@@ -253,6 +259,7 @@ impl SelectionRequest {
             interactive_eta_target: DEFAULT_INTERACTIVE_ETA_TARGET,
             max_candidates: DEFAULT_MAX_CANDIDATES,
             accept_exact_names: false,
+            better_than: None,
         }
     }
 }
@@ -832,6 +839,19 @@ fn select(
             }
             continue;
         }
+        if let Some(stored) = request.better_than
+            && quality_rank(tier) <= quality_rank(stored)
+        {
+            if explain {
+                tracing::debug!(
+                    candidate = crate::score::candidate_name(&slot.candidate),
+                    tier = ?tier,
+                    stored = stored.as_str(),
+                    "dropped a candidate that is no better than the stored file"
+                );
+            }
+            continue;
+        }
         acceptable_count += 1;
         let eta = estimate_eta(&slot.candidate);
         scored.push(ScoredCandidate {
@@ -1363,6 +1383,42 @@ mod tests {
                     Some(100_000),
                     None,
                     Some(true),
+                ),
+            )],
+        );
+        assert_eq!(plan.attempts.len(), 1);
+        assert_eq!(plan.failure, None);
+    }
+
+    #[test]
+    fn a_candidate_no_better_than_the_stored_tier_is_dropped() {
+        let mut request = interactive();
+        request.better_than = Some(QualityTier::LossyHigh);
+        let plan = select_candidates(
+            &request,
+            vec![CandidateSlot::new(
+                0,
+                0,
+                mp3(
+                    "Jeff Buckley/Grace/01 - Mojo Pin.mp3",
+                    320,
+                    Some(1_000_000),
+                    Some(100_000),
+                ),
+            )],
+        );
+        assert!(plan.attempts.is_empty());
+        assert_eq!(plan.failure, Some(FailureReason::NoAcceptableQuality));
+
+        let plan = select_candidates(
+            &request,
+            vec![CandidateSlot::new(
+                0,
+                0,
+                flac(
+                    "Jeff Buckley/Grace/01 - Mojo Pin.flac",
+                    Some(1_000_000),
+                    Some(100_000),
                 ),
             )],
         );

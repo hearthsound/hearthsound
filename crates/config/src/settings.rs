@@ -923,7 +923,7 @@ mod tests {
     async fn rows_for_unregistered_keys_are_ignored() {
         let (_dir, _database, pool) = database().await;
         sqlx::query("INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)")
-            .bind("upgrades.include_cached")
+            .bind("radio.remote_ratio")
             .bind("true")
             .bind(now_millis())
             .execute(&pool)

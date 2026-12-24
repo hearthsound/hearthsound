@@ -64,6 +64,7 @@ mod reload;
 mod serve_lock;
 mod server;
 mod services;
+pub mod upgrades;
 pub mod web;
 
 pub use error::ServerError;

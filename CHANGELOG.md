@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-23
+
+A nightly pass now improves stored songs that are below the quality profile's cutoff.
+
+### Added
+
+- Automatic quality upgrades: a scheduled pass replaces stored lossy files with better versions, keeping the song's id, play counts, likes and playlists, and the web client moves playback to the new file without a reload.
+- `upgrades.schedule` (default `0 2 * * *`), `upgrades.max_per_run` (default 50, 0 switches upgrades off) and `upgrades.include_cached` (default off) settings.
+- The `track.upgraded` event names the replacement file's content type.
+
 ## [0.4.0] - 2026-12-23
 
 ### Added

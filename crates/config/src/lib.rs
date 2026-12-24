@@ -533,6 +533,16 @@ pub mod keys {
     /// Number of upcoming queue items prefetched.
     pub const PREFETCH_LOOKAHEAD: SettingKey<i64> = SettingKey::new("prefetch.lookahead");
 
+    /// Cron expression, in server local time, of the nightly quality upgrade
+    /// pass.
+    pub const UPGRADES_SCHEDULE: SettingKey<String> = SettingKey::new("upgrades.schedule");
+    /// Most quality upgrades outstanding after one pass; `0` switches upgrades
+    /// off.
+    pub const UPGRADES_MAX_PER_RUN: SettingKey<i64> = SettingKey::new("upgrades.max_per_run");
+    /// Whether unpinned cached tracks are upgraded too.
+    pub const UPGRADES_INCLUDE_CACHED: SettingKey<bool> =
+        SettingKey::new("upgrades.include_cached");
+
     /// Cap on concurrent ffmpeg transcode processes.
     pub const STREAM_MAX_CONCURRENT_TRANSCODES: SettingKey<i64> =
         SettingKey::new("stream.max_concurrent_transcodes");
@@ -751,7 +761,7 @@ impl SettingsRegistry {
     ///
     /// The registry carries the built-in defaults and the constraint of each
     /// setting. Keys of features that have not landed yet (scheduled
-    /// pre-acquisition, upgrades, radio) and the `tools.<name>.*` keys of tools
+    /// pre-acquisition, radio) and the `tools.<name>.*` keys of tools
     /// no built-in feature runs are not registered.
     ///
     /// # Returns
@@ -1084,6 +1094,27 @@ impl SettingsRegistry {
                     SettingKind::Integer { min: 0, max: 100 },
                     SettingValue::Integer(3),
                     "Number of upcoming queue items prefetched",
+                ),
+                def(
+                    keys::UPGRADES_SCHEDULE,
+                    SettingKind::String { allowed: &[] },
+                    SettingValue::String("0 2 * * *".to_owned()),
+                    "Cron expression, in server local time, of the nightly quality upgrade pass",
+                ),
+                def(
+                    keys::UPGRADES_MAX_PER_RUN,
+                    SettingKind::Integer {
+                        min: 0,
+                        max: 10_000,
+                    },
+                    SettingValue::Integer(50),
+                    "Most quality upgrades outstanding after one pass; 0 switches upgrades off",
+                ),
+                def(
+                    keys::UPGRADES_INCLUDE_CACHED,
+                    SettingKind::Bool,
+                    SettingValue::Bool(false),
+                    "Whether unpinned cached tracks are upgraded too",
                 ),
                 def(
                     keys::STREAM_MAX_CONCURRENT_TRANSCODES,
@@ -2138,7 +2169,6 @@ mod tests {
         for key in [
             "acquisition.verify.fingerprint",
             "preacquire.max_tracks_per_run",
-            "upgrades.include_cached",
             "radio.remote_ratio",
             "tools.ffmpeg.path",
         ] {

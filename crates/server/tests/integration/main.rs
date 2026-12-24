@@ -29,6 +29,7 @@ mod setup;
 mod storage;
 mod stream_errors;
 mod stream_pending;
+mod upgrades;
 mod vendor;
 mod watch;
 mod web;

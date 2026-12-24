@@ -96,6 +96,7 @@ impl Services {
                         break;
                     }
                     self.apply_cached_settings();
+                    self.sync_upgrade_schedule().await;
                     self.reconcile_watchers().await;
                     // A precedence change reorders the stored fields of every
                     // entity that holds provider answers, which is a database

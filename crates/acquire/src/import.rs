@@ -45,7 +45,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use hearthsound_config::keys;
-use hearthsound_core::events::{LibraryChange, LibraryChanged, ServerEvent};
+use hearthsound_core::events::{LibraryChange, LibraryChanged, ServerEvent, TrackUpgraded};
 use hearthsound_core::providers::{
     Candidate, CandidateFile, ExternalId, ISRC, MB_ARTIST, MB_RECORDING, MB_RELEASE,
     MB_RELEASE_GROUP,
@@ -74,6 +74,7 @@ use crate::save_folder::{
     AlbumTotals, FolderDestination, NamingInputs, SaveTarget, issued_album, naming_facts,
 };
 use crate::select::AlbumFileMapping;
+use crate::upgrade::Replacement;
 use crate::verify::SourceFile;
 
 /// The window within which a downloaded file's duration must match the wanted
@@ -169,6 +170,8 @@ struct Placement<'a> {
     embed_cover: bool,
     /// The sidecar cover's file name.
     cover_filename: &'a str,
+    /// The stored file a quality upgrade replaces, when the import is one.
+    replaces: Option<&'a Replacement>,
 }
 
 /// Why a candidate was rejected.
@@ -480,7 +483,7 @@ impl AcquisitionOrchestrator {
                 continue;
             };
             match self
-                .import_file_for_track(acquisition_id, instance, track.id, verified, &target)
+                .import_file_for_track(acquisition_id, instance, track.id, verified, &target, None)
                 .await
             {
                 Ok(imported) => {
@@ -1118,9 +1121,20 @@ impl AcquisitionOrchestrator {
                 .await?;
         }
 
-        let target = self.save_target(row).await?;
+        let (target, replacement) = if row.priority == Priority::Upgrade {
+            self.upgrade_target(track_id, verified).await?
+        } else {
+            (self.save_target(row).await?, None)
+        };
         let imported = self
-            .import_file_for_track(acquisition_id, instance, track_id, verified, &target)
+            .import_file_for_track(
+                acquisition_id,
+                instance,
+                track_id,
+                verified,
+                &target,
+                replacement.as_ref(),
+            )
             .await?;
 
         let mut tx = self.database().writer().begin().await?;
@@ -1128,7 +1142,11 @@ impl AcquisitionOrchestrator {
             &mut tx,
             acquisition_id,
             imported.media_file_id,
-            Some("the file was imported into managed storage"),
+            Some(if replacement.is_some() {
+                "the replacement file was imported"
+            } else {
+                "the file was imported into managed storage"
+            }),
         )
         .await?;
         // An imported track is a library track, so its metadata is indexed like
@@ -1148,31 +1166,71 @@ impl AcquisitionOrchestrator {
         progress.eta_secs = None;
         progress.file = Some(imported.destination.clone());
         self.announce(&progress);
-        self.publish_availability(track_id, imported.availability, imported.tier);
-        self.fast_start_imported(
-            acquisition_id,
-            track_id,
-            &imported.destination,
-            imported.tier,
-        )
-        .await;
-        self.events()
-            .publish(ServerEvent::LibraryChanged(LibraryChanged {
-                entity_kind: EntityKind::Track,
-                entity_id: track_id.to_string(),
-                change: LibraryChange::Added,
-            }));
-        tracing::info!(
-            acquisition = %acquisition_id,
-            track = %track_id,
-            instance = instance.slug().as_str(),
-            storage = imported.storage.as_str(),
-            rel_path = imported.rel_path.as_str(),
-            source_root = verified.file.root.as_str(),
-            source_path = verified.file.path.as_str(),
-            source_bytes = verified.file.size,
-            "imported the acquired file"
-        );
+        if let Some(replacement) = &replacement {
+            match imported.tier {
+                Some(tier) => {
+                    let content_type = imported
+                        .destination
+                        .extension()
+                        .and_then(|extension| extension.to_str())
+                        .map(|extension| {
+                            hearthsound_library::query::content_type_for(
+                                &extension.to_ascii_lowercase(),
+                            )
+                            .to_owned()
+                        });
+                    self.events()
+                        .publish(ServerEvent::TrackUpgraded(TrackUpgraded {
+                            track_id: track_id.to_string(),
+                            quality: tier,
+                            align_offset_ms: replacement.align_offset_ms,
+                            content_type,
+                        }));
+                }
+                None => {
+                    self.publish_availability(track_id, imported.availability, imported.tier);
+                }
+            }
+            tracing::info!(
+                acquisition = %acquisition_id,
+                track = %track_id,
+                from = replacement.old_tier.as_str(),
+                to = imported
+                    .tier
+                    .map(|tier| tier.as_str())
+                    .unwrap_or("unknown"),
+                storage = imported.storage.as_str(),
+                rel_path = imported.rel_path.as_str(),
+                align_offset_ms = ?replacement.align_offset_ms,
+                "upgraded a track's file"
+            );
+        } else {
+            self.publish_availability(track_id, imported.availability, imported.tier);
+            self.fast_start_imported(
+                acquisition_id,
+                track_id,
+                &imported.destination,
+                imported.tier,
+            )
+            .await;
+            self.events()
+                .publish(ServerEvent::LibraryChanged(LibraryChanged {
+                    entity_kind: EntityKind::Track,
+                    entity_id: track_id.to_string(),
+                    change: LibraryChange::Added,
+                }));
+            tracing::info!(
+                acquisition = %acquisition_id,
+                track = %track_id,
+                instance = instance.slug().as_str(),
+                storage = imported.storage.as_str(),
+                rel_path = imported.rel_path.as_str(),
+                source_root = verified.file.root.as_str(),
+                source_path = verified.file.path.as_str(),
+                source_bytes = verified.file.size,
+                "imported the acquired file"
+            );
+        }
         post_import(instance, &verified.file).await;
         self.release_staging(acquisition_id).await;
         Ok(imported)
@@ -1204,6 +1262,9 @@ impl AcquisitionOrchestrator {
     /// - `verified`: the verified file, whose probe the rows are built from.
     /// - `target`: where the file goes: the saver's scanned folder or the
     ///   managed library.
+    /// - `replaces`: the stored file a quality upgrade replaces, when the
+    ///   import is one; the new file takes the old relative path with the new
+    ///   extension and the old row and file are replaced.
     ///
     /// # Returns
     ///
@@ -1221,6 +1282,7 @@ impl AcquisitionOrchestrator {
         track_id: EntityId,
         verified: &VerifiedFile,
         target: &SaveTarget,
+        replaces: Option<&Replacement>,
     ) -> Result<ImportedFile, AcquireError> {
         let track = self
             .library()
@@ -1268,7 +1330,12 @@ impl AcquisitionOrchestrator {
         let year = facts.year;
         let disc_total = facts.disc_total;
         let track_total = facts.track_total;
-        let relative = facts.render(&template, &extension)?;
+        let relative = match replaces {
+            Some(replacement) => {
+                PathBuf::from(&replacement.old.rel_path).with_extension(&extension)
+            }
+            None => facts.render(&template, &extension)?,
+        };
 
         // Work on a copy inside the acquisition's staging directory, so the
         // backend's own file is never written to and a crash cannot leave a
@@ -1342,13 +1409,14 @@ impl AcquisitionOrchestrator {
             cover: cover.as_ref(),
             embed_cover,
             cover_filename: &cover_filename,
+            replaces,
         };
         let Some(folder) = reserved else {
             return self.place_file(&placement, None).await;
         };
         match self.place_file(&placement, Some(&folder)).await {
             Ok(imported) => Ok(imported),
-            Err(error) if is_folder_unavailable(&error) => {
+            Err(error) if replaces.is_none() && is_folder_unavailable(&error) => {
                 let name = folder.folder.name.as_str();
                 tracing::warn!(
                     acquisition = %acquisition_id,
@@ -1402,6 +1470,7 @@ impl AcquisitionOrchestrator {
             cover,
             embed_cover,
             cover_filename,
+            replaces,
         } = *placement;
         let (base, storage, availability, link_mode) = match folder {
             Some(destination) => (
@@ -1585,8 +1654,71 @@ impl AcquisitionOrchestrator {
                 None => {}
             }
             tracks::set_track_availability(&mut tx, track_id, availability, None).await?;
-            tx.commit().await?;
+
+            // A quality upgrade swaps the stored file: the old row is deleted
+            // and the old file parked under a hidden name before the commit,
+            // so a scan never sees the old path missing while its row exists,
+            // or the new file without its row.
+            let mut parked: Option<PathBuf> = None;
+            if let Some(replacement) = replaces {
+                media_files::delete_media_file(&mut tx, replacement.old.id).await?;
+                let hidden = replacement
+                    .old_path
+                    .with_file_name(format!(".{}.hsreplaced", hearthsound_core::new_uuid_v7()));
+                match tokio::fs::rename(&replacement.old_path, &hidden).await {
+                    Ok(()) => parked = Some(hidden),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(source) => {
+                        let _ = tx.rollback().await;
+                        let _ = tokio::fs::remove_file(&destination).await;
+                        return Err(AcquireError::Io {
+                            path: replacement.old_path.clone(),
+                            source,
+                        });
+                    }
+                }
+            }
+
+            if let Err(error) = tx.commit().await {
+                if let Some(replacement) = replaces
+                    && let Some(hidden) = parked.as_ref()
+                    && let Err(rename_error) =
+                        tokio::fs::rename(hidden, &replacement.old_path).await
+                {
+                    tracing::warn!(
+                        path = %replacement.old_path.display(),
+                        %rename_error,
+                        "the replaced file could not be restored after a failed commit"
+                    );
+                }
+                let _ = tokio::fs::remove_file(&destination).await;
+                return Err(error.into());
+            }
             drop(reservation);
+
+            if let Some(replacement) = replaces {
+                if let Some(hidden) = parked.as_ref()
+                    && let Err(error) = tokio::fs::remove_file(hidden).await
+                {
+                    tracing::warn!(
+                        path = %hidden.display(),
+                        %error,
+                        "the replaced file could not be removed"
+                    );
+                }
+                if replacement.old.storage != StorageClass::Folder {
+                    let root = self.storage_roots().root_for(replacement.old.storage);
+                    if let Err(error) =
+                        placement::prune_empty_parents(&replacement.old_path, root).await
+                    {
+                        tracing::warn!(
+                            path = %replacement.old_path.display(),
+                            %error,
+                            "the emptied directories of the replaced file could not be pruned"
+                        );
+                    }
+                }
+            }
 
             return Ok(ImportedFile {
                 destination,
@@ -1956,7 +2088,7 @@ fn extension_of(file: &ResolvedFile, probe: &ProbeResult) -> String {
 /// # Returns
 ///
 /// The tier, or `None` when the attributes do not decide one.
-fn quality_tier_of(destination: &Path, probe: &ProbeResult) -> Option<QualityTier> {
+pub(crate) fn quality_tier_of(destination: &Path, probe: &ProbeResult) -> Option<QualityTier> {
     let format = match probe.codec {
         Codec::Opus => "opus".to_owned(),
         _ => probe.container.as_str().to_owned(),

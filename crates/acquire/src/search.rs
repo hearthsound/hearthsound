@@ -39,7 +39,7 @@ use tokio::time::Instant;
 use crate::blocklist::BlockedFile;
 use crate::error::AcquireError;
 use crate::orchestrator::AcquisitionOrchestrator;
-use crate::profile::{QualityProfile, file_format, quality_tier};
+use crate::profile::{QualityProfile, file_format, media_file_tier, quality_tier};
 use crate::repo::{self, AcquisitionRow};
 use crate::score::{MatchOutcome, MatchTarget, candidate_name, score_candidate};
 use crate::select::{
@@ -337,6 +337,14 @@ impl AcquisitionOrchestrator {
         );
 
         let snapshot = self.settings().current();
+        let better_than = if priority == Priority::Upgrade {
+            self.library()
+                .preferred_media_file(track_id)
+                .await?
+                .and_then(|file| media_file_tier(&file))
+        } else {
+            None
+        };
         let selection = Selection::Track(SelectionRequest {
             class: RequestClass::from_priority(priority),
             target: MatchTarget::from_track(
@@ -352,6 +360,7 @@ impl AcquisitionOrchestrator {
             ),
             max_candidates: snapshot.get(keys::ACQUISITION_MAX_CANDIDATES)?.max(0) as usize,
             accept_exact_names: false,
+            better_than,
         });
         let poll_interval = Duration::from_millis(
             snapshot

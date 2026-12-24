@@ -385,6 +385,91 @@ pub async fn active_for_track(
     row.map(AcquisitionDbRow::decode).transpose()
 }
 
+/// Counts the quality upgrades that are still active.
+///
+/// # Parameters
+///
+/// - `conn`: the connection or transaction to read on.
+///
+/// # Returns
+///
+/// The number of `upgrade` priority rows not in `completed`, `failed` or
+/// `cancelled`.
+///
+/// # Errors
+///
+/// Returns [`AcquireError::Database`] when the read fails.
+pub(crate) async fn count_active_upgrades(
+    conn: &mut SqliteConnection,
+) -> Result<i64, AcquireError> {
+    let count: i64 = sqlx::query_scalar!(
+        "SELECT COUNT(*) FROM acquisitions \
+         WHERE priority = 'upgrade' AND state NOT IN ('completed', 'failed', 'cancelled')"
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(count)
+}
+
+/// Reads one page of tracks that may be candidates for a quality upgrade.
+///
+/// A track is a candidate when it is stored (`local` or `cached`), its
+/// preferred file is below the profile cutoff (see the caller's tier filter),
+/// it is pinned or is a cached track and `include_cached` is true, it has no
+/// active acquisition, and, when `lossy_only` is true, its preferred file is
+/// not marked lossless. Candidates never tried for an upgrade come first, then
+/// the least recently tried ones, so a track that found nothing last night
+/// rotates to the back instead of blocking others.
+///
+/// # Parameters
+///
+/// - `conn`: the connection or transaction to read on.
+/// - `include_cached`: whether unpinned cached tracks are candidates too.
+/// - `lossy_only`: whether the cutoff is lossless, so a lossless file needs no
+///   upgrade.
+/// - `limit`: the most ids to return.
+/// - `offset`: how many rows of the ordered result set to skip.
+///
+/// # Returns
+///
+/// The track ids in candidate order.
+///
+/// # Errors
+///
+/// Returns [`AcquireError::Database`] when the read fails, or
+/// [`AcquireError::CorruptId`] when a stored id is not a UUID.
+pub(crate) async fn upgrade_candidate_page(
+    conn: &mut SqliteConnection,
+    include_cached: bool,
+    lossy_only: bool,
+    limit: i64,
+    offset: i64,
+) -> Result<Vec<EntityId>, AcquireError> {
+    let rows: Vec<Vec<u8>> = sqlx::query_scalar!(
+        "SELECT t.id FROM tracks t \
+         JOIN media_files mf ON mf.track_id = t.id AND mf.is_preferred = 1 \
+         LEFT JOIN track_retention tr ON tr.track_id = t.id \
+         WHERE t.availability IN ('local', 'cached') \
+           AND (COALESCE(tr.pinned, 0) = 1 OR (? = 1 AND t.availability = 'cached')) \
+           AND (? = 0 OR mf.lossless IS NOT 1) \
+           AND NOT EXISTS (SELECT 1 FROM acquisitions a WHERE a.track_id = t.id \
+                           AND a.state NOT IN ('completed', 'failed', 'cancelled')) \
+         ORDER BY (SELECT MAX(a.created_at) FROM acquisitions a WHERE a.track_id = t.id AND a.priority = 'upgrade') IS NOT NULL, \
+                  (SELECT MAX(a.created_at) FROM acquisitions a WHERE a.track_id = t.id AND a.priority = 'upgrade'), \
+                  t.id \
+         LIMIT ? OFFSET ?",
+        include_cached,
+        lossy_only,
+        limit,
+        offset,
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    rows.iter()
+        .map(|bytes| entity(IdPrefix::Track, bytes))
+        .collect()
+}
+
 /// Reads the active album-granular acquisition of an album.
 ///
 /// An album has at most one such row in an [`ACTIVE_STATES`] state, so a track

@@ -144,6 +144,14 @@ Each setting is read by env > file > database > default.
 | `tools.yt-dlp.path` | empty | Absolute path of the yt-dlp executable; empty means not configured |
 | `tools.yt-dlp.env_allowlist` | `PATH`, `HOME` | Server environment variables passed to yt-dlp; every other variable is cleared |
 
+## upgrades
+
+| Key | Default | Meaning | Constraint | User |
+|---|---|---|---|---|
+| `upgrades.schedule` | `0 2 * * *` | Cron expression, in server local time, of the nightly quality upgrade pass |
+| `upgrades.max_per_run` | 50 | Most quality upgrades outstanding after one pass; 0 switches upgrades off | 0..=10000 |
+| `upgrades.include_cached` | false | Whether unpinned cached tracks are upgraded too |
+
 ## uploads
 
 | Key | Default | Meaning | Constraint | User |
