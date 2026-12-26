@@ -462,7 +462,7 @@ async fn a_catalog_error_keeps_the_previous_entries() {
                     "name": "Weekly Jams",
                     "description": "A week of listening",
                     "tracks": [
-                        { "title": "Sync Song", "artists": ["Sync Artist"] }
+                        { "title": "Missing Song", "artists": ["Sync Artist"] }
                     ]
                 }]
             }),

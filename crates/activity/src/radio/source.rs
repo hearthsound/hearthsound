@@ -14,18 +14,27 @@ use crate::radio::RadioError;
 /// The discovery queries a radio station is built from.
 #[async_trait]
 pub trait RadioSource: Send + Sync {
-    /// Suggests tracks similar to a seed track.
+    /// Lists the discovery instance slugs that can suggest similar tracks.
+    ///
+    /// # Returns
+    ///
+    /// The slugs of every discovery source, in layer order.
+    fn similar_track_sources(&self) -> Vec<String>;
+
+    /// Suggests tracks similar to a seed track, asking one discovery source.
     ///
     /// # Parameters
     ///
+    /// - `source`: the slug of the discovery instance to ask.
     /// - `seed`: the track to find similar tracks for.
     /// - `limit`: the maximum number of suggestions.
     ///
     /// # Errors
     ///
-    /// Returns [`RadioError::Catalog`] when the lookup failed.
+    /// Returns [`RadioError::Catalog`] when the source's lookup failed.
     async fn similar_tracks(
         &self,
+        source: &str,
         seed: &TrackSeed,
         limit: u32,
     ) -> Result<Vec<SuggestedTrack>, RadioError>;
@@ -78,22 +87,6 @@ pub trait RadioSource: Send + Sync {
         limit: u32,
     ) -> Result<Vec<SuggestedTrack>, RadioError>;
 
-    /// Lists the artists most popular for a genre or tag.
-    ///
-    /// # Parameters
-    ///
-    /// - `genre`: the lowercase genre or tag name.
-    /// - `limit`: the maximum number of artists.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RadioError::Catalog`] when the lookup failed.
-    async fn genre_top_artists(
-        &self,
-        genre: &str,
-        limit: u32,
-    ) -> Result<Vec<SuggestedArtist>, RadioError>;
-
     /// Resolves one suggested track into a stored row.
     ///
     /// # Parameters
@@ -114,12 +107,17 @@ pub trait RadioSource: Send + Sync {
 
 #[async_trait]
 impl RadioSource for hearthsound_catalog::DiscoveryService {
+    fn similar_track_sources(&self) -> Vec<String> {
+        hearthsound_catalog::DiscoveryService::similar_track_sources(self)
+    }
+
     async fn similar_tracks(
         &self,
+        source: &str,
         seed: &TrackSeed,
         limit: u32,
     ) -> Result<Vec<SuggestedTrack>, RadioError> {
-        hearthsound_catalog::DiscoveryService::similar_tracks(self, seed, limit)
+        hearthsound_catalog::DiscoveryService::similar_tracks(self, source, seed, limit)
             .await
             .map_err(RadioError::from)
     }
@@ -150,16 +148,6 @@ impl RadioSource for hearthsound_catalog::DiscoveryService {
         limit: u32,
     ) -> Result<Vec<SuggestedTrack>, RadioError> {
         hearthsound_catalog::DiscoveryService::genre_top_tracks(self, genre, limit)
-            .await
-            .map_err(RadioError::from)
-    }
-
-    async fn genre_top_artists(
-        &self,
-        genre: &str,
-        limit: u32,
-    ) -> Result<Vec<SuggestedArtist>, RadioError> {
-        hearthsound_catalog::DiscoveryService::genre_top_artists(self, genre, limit)
             .await
             .map_err(RadioError::from)
     }

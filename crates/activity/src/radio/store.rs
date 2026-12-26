@@ -9,6 +9,7 @@ use sqlx::SqliteConnection;
 use uuid::Uuid;
 
 use crate::radio::pool::{Candidate, ServedRow};
+use crate::radio::seed::SeedSong;
 use crate::radio::{RadioError, RadioSeedKind};
 
 /// One loaded radio session.
@@ -18,9 +19,11 @@ pub(crate) struct SessionRow {
     pub kind: RadioSeedKind,
     /// The seed reference.
     pub seed_ref: String,
+    /// The seed songs the station expands from.
+    pub seeds: Vec<SeedSong>,
     /// The candidate pool.
     pub pool: Vec<Candidate>,
-    /// Deduplication keys already used for drift expansion.
+    /// Expansion keys already answered by a source.
     pub expanded: Vec<String>,
 }
 
@@ -73,6 +76,7 @@ pub(crate) async fn prune_sessions(
 /// - `kind`: the seed kind.
 /// - `seed_ref`: the seed reference.
 /// - `title`: the station title.
+/// - `seeds`: the seed songs the station expands from.
 /// - `pool`: the initial candidate pool.
 /// - `now`: the current time in unix milliseconds.
 ///
@@ -87,21 +91,25 @@ pub(crate) async fn insert_session(
     kind: RadioSeedKind,
     seed_ref: &str,
     title: &str,
+    seeds: &[SeedSong],
     pool: &[Candidate],
     now: i64,
 ) -> Result<(), RadioError> {
     let pool =
         serde_json::to_string(pool).map_err(|error| RadioError::Corrupt(error.to_string()))?;
+    let seeds =
+        serde_json::to_string(seeds).map_err(|error| RadioError::Corrupt(error.to_string()))?;
     sqlx::query(
-        "INSERT INTO radio_sessions (id, user_id, seed_kind, seed_ref, title, pool, expanded, \
-                                     created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?, '[]', ?, ?)",
+        "INSERT INTO radio_sessions (id, user_id, seed_kind, seed_ref, title, seeds, pool, \
+                                     expanded, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, '[]', ?, ?)",
     )
     .bind(id.as_bytes().as_slice())
     .bind(user.as_bytes().as_slice())
     .bind(kind.as_str())
     .bind(seed_ref)
     .bind(title)
+    .bind(seeds)
     .bind(pool)
     .bind(now)
     .bind(now)
@@ -109,6 +117,9 @@ pub(crate) async fn insert_session(
     .await?;
     Ok(())
 }
+
+/// The stored columns of one radio session row.
+type StoredSessionRow = (Vec<u8>, String, String, String, String, String, i64);
 
 /// Loads one session owned by a listener.
 ///
@@ -133,14 +144,16 @@ pub(crate) async fn load_session(
     session: Uuid,
     now: i64,
 ) -> Result<LoadedSession, RadioError> {
-    let row: Option<(Vec<u8>, String, String, String, String, i64)> = sqlx::query_as(
-        "SELECT user_id, seed_kind, seed_ref, pool, expanded, updated_at \
+    let row: Option<StoredSessionRow> = sqlx::query_as(
+        "SELECT user_id, seed_kind, seed_ref, seeds, pool, expanded, updated_at \
          FROM radio_sessions WHERE id = ?",
     )
     .bind(session.as_bytes().as_slice())
     .fetch_optional(&mut *conn)
     .await?;
-    let Some((user_bytes, kind_text, seed_ref, pool_text, expanded_text, updated_at)) = row else {
+    let Some((user_bytes, kind_text, seed_ref, seeds_text, pool_text, expanded_text, updated_at)) =
+        row
+    else {
         return Err(RadioError::NotFound);
     };
     let owner = super::seed::decode_blob(&user_bytes)?;
@@ -152,6 +165,8 @@ pub(crate) async fn load_session(
     }
     let kind = RadioSeedKind::parse(&kind_text)
         .ok_or_else(|| RadioError::Corrupt(format!("unknown radio seed kind `{kind_text}`")))?;
+    let seeds: Vec<SeedSong> = serde_json::from_str(&seeds_text)
+        .map_err(|error| RadioError::Corrupt(error.to_string()))?;
     let pool: Vec<Candidate> =
         serde_json::from_str(&pool_text).map_err(|error| RadioError::Corrupt(error.to_string()))?;
     let expanded: Vec<String> = serde_json::from_str(&expanded_text)
@@ -180,6 +195,7 @@ pub(crate) async fn load_session(
         row: SessionRow {
             kind,
             seed_ref,
+            seeds,
             pool,
             expanded,
         },

@@ -7,7 +7,7 @@
       "name": "AGPL-3.0-or-later",
       "identifier": "AGPL-3.0-or-later"
     },
-    "version": "0.7.0"
+    "version": "0.7.1"
   },
   "paths": {
     "/api/v1/admin/acquisitions": {
@@ -4064,7 +4064,7 @@
           "radio"
         ],
         "summary": "Starts a radio station (`POST /api/v1/radio`).",
-        "description": "# Parameters\n\n- `authed`: the listener.\n- `state`: the shared services.\n- `body`: the seed, excluded ids and optional count.\n\n# Returns\n\nThe session id, title and first served items.\n\n# Errors\n\nAnswers `invalid-request` (400) for an unknown seed kind, a missing seed\nfield, a wrong id prefix or a count outside 1..=25, `not-found` (404) when\nthe seed row does not exist, `radio-empty` (422) when discovery found\nnothing, and `internal` when a read fails.",
+        "description": "# Parameters\n\n- `authed`: the listener.\n- `state`: the shared services.\n- `body`: the seed, excluded ids and optional count.\n\n# Returns\n\nThe session id, title and first served items.\n\n# Errors\n\nAnswers `invalid-request` (400) for an unknown seed kind, a missing seed\nfield, a wrong id prefix or a count outside 1..=25, `not-found` (404) when\nthe seed row does not exist, `radio-empty` (422) when discovery found\nnothing, `radio-unavailable` (503) when the music sources did not answer,\nand `internal` when a read fails.",
         "operationId": "start_radio",
         "requestBody": {
           "content": {
@@ -4119,6 +4119,16 @@
           },
           "422": {
             "description": "No similar music was found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The music sources did not answer",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -4197,7 +4207,7 @@
           "radio"
         ],
         "summary": "Serves the next batch of an existing station\n(`POST /api/v1/radio/{id}/tracks`).",
-        "description": "# Parameters\n\n- `authed`: the listener.\n- `state`: the shared services.\n- `id`: the session client id (`rs_...`).\n- `body`: the optional count and excluded ids.\n\n# Returns\n\nThe next items, possibly empty when the station is exhausted.\n\n# Errors\n\nAnswers `invalid-request` (400) for a count outside 1..=25, `not-found`\n(404) for an unknown, foreign or expired session, and `internal` when a\nread fails.",
+        "description": "# Parameters\n\n- `authed`: the listener.\n- `state`: the shared services.\n- `id`: the session client id (`rs_...`).\n- `body`: the optional count and excluded ids.\n\n# Returns\n\nThe next items, possibly empty when the station is exhausted.\n\n# Errors\n\nAnswers `invalid-request` (400) for a count outside 1..=25, `not-found`\n(404) for an unknown, foreign or expired session,\n`radio-unavailable` (503) when the music sources did not answer and nothing\ncould be served, and `internal` when a read fails.",
         "operationId": "next_radio_tracks",
         "parameters": [
           {
@@ -4253,6 +4263,16 @@
           },
           "404": {
             "description": "No such session belongs to the caller",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The music sources did not answer",
             "content": {
               "application/problem+json": {
                 "schema": {

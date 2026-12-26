@@ -1,10 +1,12 @@
 //! Radio sessions: discovery-backed stations that keep playing similar music.
 //!
 //! A session starts from a track, artist, album, playlist, genre or ended queue.
-//! It builds a scored candidate pool from the discovery layer, then serves
-//! tracks one batch at a time while filtering dislikes, recent plays, duplicates
-//! and repeated artists. Selection is library-neutral: whether a track is
-//! already stored or remote never changes its score or its place in the order.
+//! Every station is seeded from songs: each seed song asks every discovery
+//! source for songs similar to it, and the answers are merged by reciprocal
+//! rank fusion so songs several sources agree on rise. Selection is
+//! library-neutral: whether a track is already stored or remote never changes
+//! its score or its place in the order. The songs of similar artists are a last
+//! resort only when no source names any similar song.
 
 mod pool;
 mod seed;
@@ -15,17 +17,20 @@ mod store;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 
 use hearthsound_catalog::CatalogError;
 use hearthsound_core::EntityKind;
-use hearthsound_core::providers::SuggestedTrack;
+use hearthsound_core::providers::{ArtistSeed, SuggestedTrack};
 use hearthsound_db::Database;
 use hearthsound_library::LibraryError;
 use sqlx::SqlitePool;
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::now_millis;
-use crate::radio::pool::{Candidate, CandidateState, ServedRow};
+use crate::radio::pool::{Candidate, CandidateState, ExpansionReport, ServedRow};
+use crate::radio::seed::SeedSong;
 use crate::radio::store::SessionRow;
 
 pub use crate::radio::seed::genre_display;
@@ -40,8 +45,8 @@ pub const DEFAULT_BATCH: u32 = 10;
 pub const MAX_BATCH: u32 = 25;
 /// Most tracks a queue seed may carry.
 pub const MAX_QUEUE_SEEDS: usize = 25;
-/// How many tracks a playlist, album or queue vibe uses as seeds.
-pub const VIBE_SEEDS: u32 = 8;
+/// Most seed songs a station uses.
+pub const MAX_SEEDS: usize = 60;
 /// How many recent distinct plays are excluded.
 pub const RECENT_PLAYS_EXCLUDED: usize = 50;
 /// Largest persisted initial candidate pool.
@@ -50,10 +55,16 @@ pub const POOL_MAX: usize = 400;
 pub const DRIFT_THRESHOLD: usize = 30;
 /// How many recent served tracks feed one drift expansion.
 pub const DRIFT_SEEDS: u32 = 5;
-/// Most suggestions one drift seed requests.
-pub const DRIFT_LIMIT: u32 = 30;
-/// Weight of one drift suggestion list.
-pub(crate) const DRIFT_WEIGHT: f32 = 0.7;
+/// Most suggestions one seed or drift list requests.
+pub(crate) const SIMILAR_LIMIT: u32 = 100;
+/// Weight of one seed song's similar-track lists.
+pub(crate) const SEED_WEIGHT: f32 = 1.0;
+/// Weight of one drift seed's similar-track lists.
+pub(crate) const DRIFT_WEIGHT: f32 = 0.5;
+/// Divisor offset of reciprocal rank fusion.
+pub(crate) const RANK_OFFSET: f32 = 20.0;
+/// Score multiplier per use of one origin.
+pub(crate) const ORIGIN_DECAY: f32 = 0.7;
 /// Score jitter range around one.
 pub const SCORE_JITTER: f32 = 0.15;
 /// Session lifetime in milliseconds.
@@ -69,6 +80,29 @@ pub const MAX_STATIONS: usize = 24;
 /// Genre names that never become stations.
 pub const GENRE_STOPLIST: [&str; 5] = ["unknown", "other", "misc", "none", "genre"];
 
+/// Seeds a first expansion round asks about.
+const FIRST_EXPAND_SEEDS: usize = 4;
+/// Seeds each following expansion round asks about.
+const EXPAND_ROUND_SEEDS: usize = 4;
+/// Unused seeds a refill expands.
+const NEXT_EXPAND_SEEDS: usize = 3;
+/// Open candidates the expansion targets per requested song.
+const EXPAND_TARGET_FACTOR: usize = 3;
+/// Time after which enough open candidates stop an expansion wait.
+const EXPAND_SOFT_DEADLINE_MS: u64 = 4_000;
+/// Time after which an expansion stops waiting for answers.
+const EXPAND_HARD_DEADLINE_MS: u64 = 12_000;
+/// Time budget for selecting one batch.
+const SELECT_DEADLINE_MS: u64 = 10_000;
+/// Most candidates one selection call tries per requested song.
+const SELECT_ATTEMPT_FACTOR: usize = 4;
+/// Most candidates resolved in parallel.
+const RESOLVE_CONCURRENCY: usize = 4;
+/// Most similar artists the last-resort fallback reads.
+const FALLBACK_ARTISTS: usize = 10;
+/// Most songs per similar artist the last-resort fallback reads.
+const FALLBACK_SONGS: usize = 5;
+
 /// How a radio station was seeded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RadioSeed {
@@ -76,9 +110,9 @@ pub enum RadioSeed {
     Track(Uuid),
     /// An artist seed.
     Artist(Uuid),
-    /// An album seed; the album's tracks form the vibe and are excluded.
+    /// An album seed; the album's tracks seed the station and are excluded.
     Album(Uuid),
-    /// A playlist seed; the playlist's tracks form the vibe and are excluded.
+    /// A playlist seed; the playlist's tracks seed the station and are excluded.
     Playlist(Uuid),
     /// A genre seed, carrying the genre or tag name.
     Genre(String),
@@ -143,11 +177,16 @@ impl RadioSeedKind {
 pub struct RadioOptions {
     /// How many songs must play before the same artist returns.
     pub artist_spacing: u32,
+    /// Days of listening a genre station reads.
+    pub recent_days: u32,
 }
 
 impl Default for RadioOptions {
     fn default() -> Self {
-        RadioOptions { artist_spacing: 4 }
+        RadioOptions {
+            artist_spacing: 4,
+            recent_days: 30,
+        }
     }
 }
 
@@ -180,6 +219,9 @@ pub enum RadioError {
     /// No discovery answer produced a playable track.
     #[error("no similar music was found for this radio")]
     Empty,
+    /// The music sources did not answer.
+    #[error("the music sources did not answer")]
+    Unavailable,
     /// The database rejected a read or a write.
     #[error("database error: {0}")]
     Database(#[from] sqlx::Error),
@@ -209,6 +251,40 @@ pub(crate) fn map_activity_error(error: crate::ActivityError) -> RadioError {
         crate::ActivityError::CorruptId(error) => RadioError::Corrupt(error.to_string()),
         other => RadioError::Corrupt(other.to_string()),
     }
+}
+
+/// Which expansion strategy a selection call follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BatchMode {
+    /// Start and preview expand the first four seeds, then four more at a time.
+    Initial,
+    /// A refill retries missing lists, expands three unused seeds, then drifts.
+    Continue,
+}
+
+/// Outcome of resolving one picked candidate.
+enum Resolved {
+    /// The suggestion resolved to a stored track.
+    Found(Uuid),
+    /// The suggestion resolved to no row.
+    NotFound,
+    /// The source lookup failed.
+    Failed(RadioError),
+}
+
+/// The tracks served by one selection call and the counters logged with it.
+#[derive(Debug, Default)]
+struct BatchOutcome {
+    /// The served rows, in order.
+    rows: Vec<ServedRow>,
+    /// The expansion counters.
+    report: ExpansionReport,
+    /// Candidates that resolved to no row.
+    unresolved: usize,
+    /// Candidate lookups that failed.
+    failed_lookups: usize,
+    /// Whether the last-resort similar-artist path filled the pool.
+    fallback: bool,
 }
 
 /// The radio engine over a database and a discovery source.
@@ -253,6 +329,9 @@ impl RadioService {
 
     /// Starts a radio station.
     ///
+    /// The station is seeded from songs, expanded across every discovery
+    /// source on demand, and its first tracks are resolved and served.
+    ///
     /// # Parameters
     ///
     /// - `user`: the listener.
@@ -267,9 +346,10 @@ impl RadioService {
     ///
     /// # Errors
     ///
-    /// Returns [`RadioError::Empty`] when no discovery instance exists or no
-    /// track could be served, [`RadioError::NotFound`] for a missing seed, and
-    /// [`RadioError::Invalid`] for a bad seed.
+    /// Returns [`RadioError::Empty`] when no discovery answer produced a
+    /// playable track, [`RadioError::Unavailable`] when lookups or lists
+    /// failed and nothing could be served, [`RadioError::NotFound`] for a
+    /// missing seed, and [`RadioError::Invalid`] for a bad seed.
     pub async fn start(
         &self,
         user: Uuid,
@@ -278,16 +358,26 @@ impl RadioService {
         count: Option<u32>,
         options: RadioOptions,
     ) -> Result<RadioStart, RadioError> {
+        let started_at = Instant::now();
         if !self.source.available() {
             return Err(RadioError::Empty);
         }
         let count = count.unwrap_or(START_BATCH).clamp(1, MAX_BATCH) as usize;
         let now = now_millis();
         let session = Uuid::now_v7();
-        let seed_data = {
+        let mut seed_data = {
             let mut connection = self.database.readers().acquire().await?;
-            seed::read(&mut connection, user, seed).await?
+            seed::read(
+                &mut connection,
+                user,
+                seed,
+                session,
+                now,
+                options.recent_days,
+            )
+            .await?
         };
+        seed::complete(self.source.as_ref(), &mut seed_data).await;
         let exclusions = pool::exclusions(
             self.database.as_ref(),
             user,
@@ -298,16 +388,11 @@ impl RadioService {
             &seed_data.excluded_tracks,
         )
         .await?;
-        let mut pool = pool::build(
-            self.source.as_ref(),
-            self.database.as_ref(),
-            user,
-            session,
-            &seed_data,
-            &exclusions,
-            now,
-        )
-        .await?;
+        let mut pool = Vec::new();
+        if !seed_data.genre_top_tracks.is_empty() {
+            pool::merge_direct(&mut pool, &seed_data.genre_top_tracks, session, &exclusions);
+            pool::finalize(&mut pool);
+        }
         {
             let mut tx = self.writer.begin_with(crate::READ_THEN_WRITE).await?;
             store::insert_session(
@@ -317,6 +402,7 @@ impl RadioService {
                 seed_data.kind,
                 &seed_data.seed_ref,
                 &seed_data.title,
+                &seed_data.seeds,
                 &pool,
                 now,
             )
@@ -340,11 +426,16 @@ impl RadioService {
             served_rows.push(row);
         }
         let remaining = count.saturating_sub(served_rows.len()) as u32;
+        let mut outcome = BatchOutcome::default();
         if remaining > 0 {
-            let selected = self
+            outcome = self
                 .select_batch(
                     user,
                     session,
+                    &seed_data.seeds,
+                    BatchMode::Initial,
+                    seed_data.artist_seed.as_ref(),
+                    seed_data.artist_id,
                     &mut pool,
                     &mut expanded,
                     &mut history,
@@ -355,13 +446,34 @@ impl RadioService {
                     now,
                 )
                 .await?;
-            served_rows.extend(selected);
+            served_rows.extend(std::mem::take(&mut outcome.rows));
         }
+        let elapsed_ms = elapsed_ms(started_at);
         if served_rows.is_empty() {
             let mut tx = self.writer.begin_with(crate::READ_THEN_WRITE).await?;
             store::delete_session(&mut tx, session).await?;
             tx.commit().await?;
-            return Err(RadioError::Empty);
+            let failed = outcome.failed_lookups > 0 || outcome.report.failed > 0;
+            let error = if failed {
+                RadioError::Unavailable
+            } else {
+                RadioError::Empty
+            };
+            log_batch(
+                true,
+                user,
+                session,
+                seed_data.kind,
+                seed_data.seeds.len(),
+                outcome.report,
+                pool.len(),
+                0,
+                outcome.unresolved,
+                outcome.failed_lookups,
+                outcome.fallback,
+                elapsed_ms,
+            );
+            return Err(error);
         }
         {
             let mut tx = self.writer.begin_with(crate::READ_THEN_WRITE).await?;
@@ -369,6 +481,20 @@ impl RadioService {
                 .await?;
             tx.commit().await?;
         }
+        log_batch(
+            false,
+            user,
+            session,
+            seed_data.kind,
+            seed_data.seeds.len(),
+            outcome.report,
+            pool.len(),
+            served_rows.len(),
+            outcome.unresolved,
+            outcome.failed_lookups,
+            outcome.fallback,
+            elapsed_ms,
+        );
         Ok(RadioStart {
             session,
             kind: seed_data.kind,
@@ -395,7 +521,8 @@ impl RadioService {
     /// # Errors
     ///
     /// Returns [`RadioError::NotFound`] when the session is missing, foreign or
-    /// expired.
+    /// expired, and [`RadioError::Unavailable`] when lookups or lists failed
+    /// and nothing could be served.
     pub async fn next(
         &self,
         user: Uuid,
@@ -404,6 +531,7 @@ impl RadioService {
         count: Option<u32>,
         options: RadioOptions,
     ) -> Result<Vec<Uuid>, RadioError> {
+        let started_at = Instant::now();
         let count = count.unwrap_or(DEFAULT_BATCH).clamp(1, MAX_BATCH);
         let lock = self.session_lock(session);
         let _guard = lock.lock().await;
@@ -415,6 +543,7 @@ impl RadioService {
         let SessionRow {
             kind,
             seed_ref,
+            seeds,
             pool,
             expanded,
             ..
@@ -436,10 +565,14 @@ impl RadioService {
             .iter()
             .map(|row| row.artist_keys.clone())
             .collect();
-        let selected = self
+        let outcome = self
             .select_batch(
                 user,
                 session,
+                &seeds,
+                BatchMode::Continue,
+                None,
+                None,
                 &mut pool,
                 &mut expanded,
                 &mut history,
@@ -459,7 +592,7 @@ impl RadioService {
             store::persist_selection(
                 &mut tx,
                 session,
-                &selected,
+                &outcome.rows,
                 start_position,
                 &pool,
                 &expanded,
@@ -468,7 +601,27 @@ impl RadioService {
             .await?;
             tx.commit().await?;
         }
-        Ok(selected.into_iter().map(|row| row.track_id).collect())
+        let elapsed_ms = elapsed_ms(started_at);
+        let failed =
+            outcome.rows.is_empty() && (outcome.failed_lookups > 0 || outcome.report.failed > 0);
+        log_batch(
+            failed,
+            user,
+            session,
+            kind,
+            seeds.len(),
+            outcome.report,
+            pool.len(),
+            outcome.rows.len(),
+            outcome.unresolved,
+            outcome.failed_lookups,
+            outcome.fallback,
+            elapsed_ms,
+        );
+        if failed {
+            return Err(RadioError::Unavailable);
+        }
+        Ok(outcome.rows.into_iter().map(|row| row.track_id).collect())
     }
 
     /// Serves a radio list for a seed without persisting a session.
@@ -486,7 +639,9 @@ impl RadioService {
     ///
     /// # Errors
     ///
-    /// Returns [`RadioError::Empty`] when nothing could be served.
+    /// Returns [`RadioError::Empty`] when nothing could be served, and
+    /// [`RadioError::Unavailable`] when lookups or lists failed and nothing
+    /// could be served.
     pub async fn preview(
         &self,
         user: Uuid,
@@ -494,15 +649,25 @@ impl RadioService {
         count: u32,
         options: RadioOptions,
     ) -> Result<Vec<Uuid>, RadioError> {
+        let started_at = Instant::now();
         if !self.source.available() {
             return Err(RadioError::Empty);
         }
         let now = now_millis();
         let session = Uuid::now_v7();
-        let seed_data = {
+        let mut seed_data = {
             let mut connection = self.database.readers().acquire().await?;
-            seed::read(&mut connection, user, seed).await?
+            seed::read(
+                &mut connection,
+                user,
+                seed,
+                session,
+                now,
+                options.recent_days,
+            )
+            .await?
         };
+        seed::complete(self.source.as_ref(), &mut seed_data).await;
         let exclusions = pool::exclusions(
             self.database.as_ref(),
             user,
@@ -513,16 +678,11 @@ impl RadioService {
             &seed_data.excluded_tracks,
         )
         .await?;
-        let mut pool = pool::build(
-            self.source.as_ref(),
-            self.database.as_ref(),
-            user,
-            session,
-            &seed_data,
-            &exclusions,
-            now,
-        )
-        .await?;
+        let mut pool = Vec::new();
+        if !seed_data.genre_top_tracks.is_empty() {
+            pool::merge_direct(&mut pool, &seed_data.genre_top_tracks, session, &exclusions);
+            pool::finalize(&mut pool);
+        }
         let mut expanded = Vec::new();
         let mut history: Vec<Vec<String>> = Vec::new();
         let mut served_history: Vec<ServedRow> = Vec::new();
@@ -538,11 +698,16 @@ impl RadioService {
             rows.push(row);
         }
         let remaining = (count as usize).saturating_sub(rows.len()) as u32;
+        let mut outcome = BatchOutcome::default();
         if remaining > 0 {
-            let selected = self
+            outcome = self
                 .select_batch(
                     user,
                     session,
+                    &seed_data.seeds,
+                    BatchMode::Initial,
+                    seed_data.artist_seed.as_ref(),
+                    seed_data.artist_id,
                     &mut pool,
                     &mut expanded,
                     &mut history,
@@ -553,24 +718,63 @@ impl RadioService {
                     now,
                 )
                 .await?;
-            rows.extend(selected);
+            rows.extend(std::mem::take(&mut outcome.rows));
         }
+        let elapsed_ms = elapsed_ms(started_at);
         if rows.is_empty() {
-            return Err(RadioError::Empty);
+            let failed = outcome.failed_lookups > 0 || outcome.report.failed > 0;
+            let error = if failed {
+                RadioError::Unavailable
+            } else {
+                RadioError::Empty
+            };
+            log_batch(
+                true,
+                user,
+                session,
+                seed_data.kind,
+                seed_data.seeds.len(),
+                outcome.report,
+                pool.len(),
+                0,
+                outcome.unresolved,
+                outcome.failed_lookups,
+                outcome.fallback,
+                elapsed_ms,
+            );
+            return Err(error);
         }
+        log_batch(
+            false,
+            user,
+            session,
+            seed_data.kind,
+            seed_data.seeds.len(),
+            outcome.report,
+            pool.len(),
+            rows.len(),
+            outcome.unresolved,
+            outcome.failed_lookups,
+            outcome.fallback,
+            elapsed_ms,
+        );
         Ok(rows.into_iter().map(|row| row.track_id).collect())
     }
 
-    /// Selects and resolves up to `count` tracks from a pool.
+    /// Expands, ranks and resolves one batch of tracks.
     ///
     /// # Parameters
     ///
     /// - `user`: the listener.
-    /// - `session`: the session id, for drift jitter.
+    /// - `session`: the session id, for jitter and shuffling.
+    /// - `seeds`: the station's seed songs.
+    /// - `mode`: whether this is the station's first call or a refill.
+    /// - `artist_seed`: the station's artist, for the last-resort fallback.
+    /// - `artist_id`: the artist's row id, for the last-resort fallback.
     /// - `pool`: the mutable candidate pool.
-    /// - `expanded`: drift keys already expanded.
+    /// - `expanded`: answered seed-source markers.
     /// - `history`: artist keys of served tracks, oldest first.
-    /// - `served_history`: served rows for drift seeding.
+    /// - `served_history`: served rows, oldest first.
     /// - `exclusions`: the call's exclusions.
     /// - `count`: tracks to serve.
     /// - `spacing`: artist spacing.
@@ -578,12 +782,16 @@ impl RadioService {
     ///
     /// # Errors
     ///
-    /// Returns [`RadioError`] when a read or lookup fails.
+    /// Returns [`RadioError`] when a read or lookup fails unexpectedly.
     #[allow(clippy::too_many_arguments)]
     async fn select_batch(
         &self,
         user: Uuid,
         session: Uuid,
+        seeds: &[SeedSong],
+        mode: BatchMode,
+        artist_seed: Option<&ArtistSeed>,
+        artist_id: Option<Uuid>,
         pool: &mut Vec<Candidate>,
         expanded: &mut Vec<String>,
         history: &mut Vec<Vec<String>>,
@@ -592,96 +800,251 @@ impl RadioService {
         count: u32,
         spacing: u32,
         now: i64,
-    ) -> Result<Vec<ServedRow>, RadioError> {
+    ) -> Result<BatchOutcome, RadioError> {
         if count == 0 {
-            return Ok(Vec::new());
+            return Ok(BatchOutcome::default());
         }
-        let mut index: HashMap<String, usize> = pool
-            .iter()
-            .enumerate()
-            .map(|(position, candidate)| (candidate.key.clone(), position))
-            .collect();
-        let mut chosen: HashSet<Uuid> = HashSet::new();
-        let mut output = Vec::new();
-        let mut attempts = 0_u32;
-        let max_attempts = count.saturating_mul(3);
-        let mut drifted = false;
-        while output.len() < count as usize && attempts < max_attempts {
-            let open = pool
-                .iter()
-                .filter(|candidate| candidate.state == CandidateState::Open)
-                .count();
-            if open < DRIFT_THRESHOLD && !drifted {
-                drifted = true;
-                pool::expand_drift(
-                    &pool::DriftContext {
-                        database: self.database.as_ref(),
-                        source: self.source.as_ref(),
+        let started = Instant::now();
+        let soft = started + Duration::from_millis(EXPAND_SOFT_DEADLINE_MS);
+        let hard = started + Duration::from_millis(EXPAND_HARD_DEADLINE_MS);
+        let target_open = (count as usize).saturating_mul(EXPAND_TARGET_FACTOR);
+        let sources = self.source.similar_track_sources();
+        let mut report = ExpansionReport::default();
+        let mut fallback = false;
+
+        match mode {
+            BatchMode::Initial => {
+                let mut offset = 0usize;
+                while offset < seeds.len() && Instant::now() < hard {
+                    if offset > 0 && pool::open_count(pool) >= target_open {
+                        break;
+                    }
+                    let round = if offset == 0 {
+                        FIRST_EXPAND_SEEDS
+                    } else {
+                        EXPAND_ROUND_SEEDS
+                    };
+                    let end = (offset + round).min(seeds.len());
+                    let batch = &seeds[offset..end];
+                    offset = end;
+                    let part = pool::expand(
+                        Arc::clone(&self.source),
                         user,
                         session,
-                        served: served_history,
+                        batch,
+                        SEED_WEIGHT,
+                        expanded,
+                        pool,
                         exclusions,
-                    },
-                    expanded,
-                    pool,
-                    &mut index,
-                )
-                .await?;
-            }
-            let Some(position) = select::pick(pool, history, spacing) else {
-                break;
-            };
-            attempts += 1;
-            let suggestion = {
-                let candidate = &pool[position];
-                SuggestedTrack {
-                    title: candidate.title.clone(),
-                    artists: candidate.artists.clone(),
-                    album: candidate.album.clone(),
-                    duration_ms: candidate.duration_ms,
-                    ids: candidate.ids.clone(),
-                    score: None,
+                        target_open,
+                        soft,
+                        hard,
+                    )
+                    .await;
+                    report.merge(part);
                 }
-            };
-            let key = pool[position].key.clone();
-            let keys = pool[position].artist_keys.clone();
-            let track_id = match self.source.resolve_track(&suggestion).await {
-                Ok(Some(entity)) => entity.uuid(),
-                Ok(None) => {
-                    pool[position].state = CandidateState::Dropped;
-                    continue;
+                if pool.is_empty() && pool::all_seeds_complete(seeds, &sources, expanded) {
+                    fallback = pool::last_resort(
+                        self.source.as_ref(),
+                        self.database.as_ref(),
+                        session,
+                        artist_seed,
+                        artist_id,
+                        seeds,
+                        pool,
+                        exclusions,
+                    )
+                    .await?;
                 }
-                Err(error) => {
-                    tracing::debug!(
-                        %error,
-                        %user,
-                        "a radio candidate could not be resolved"
-                    );
-                    pool[position].state = CandidateState::Dropped;
-                    continue;
+            }
+            BatchMode::Continue => {
+                if Instant::now() < hard {
+                    let partial: Vec<SeedSong> = seeds
+                        .iter()
+                        .filter(|song| {
+                            pool::seed_has_any_expanded(song, &sources, expanded)
+                                && !pool::seed_is_complete(song, &sources, expanded)
+                        })
+                        .cloned()
+                        .collect();
+                    if !partial.is_empty() {
+                        let part = pool::expand(
+                            Arc::clone(&self.source),
+                            user,
+                            session,
+                            &partial,
+                            SEED_WEIGHT,
+                            expanded,
+                            pool,
+                            exclusions,
+                            target_open,
+                            soft,
+                            hard,
+                        )
+                        .await;
+                        report.merge(part);
+                    }
                 }
-            };
-            if exclusions.ids.contains(&track_id) || chosen.contains(&track_id) {
-                pool[position].state = CandidateState::Dropped;
-                continue;
+                if Instant::now() < hard {
+                    let unused: Vec<SeedSong> = seeds
+                        .iter()
+                        .filter(|song| !pool::seed_has_any_expanded(song, &sources, expanded))
+                        .take(NEXT_EXPAND_SEEDS)
+                        .cloned()
+                        .collect();
+                    if !unused.is_empty() {
+                        let part = pool::expand(
+                            Arc::clone(&self.source),
+                            user,
+                            session,
+                            &unused,
+                            SEED_WEIGHT,
+                            expanded,
+                            pool,
+                            exclusions,
+                            target_open,
+                            soft,
+                            hard,
+                        )
+                        .await;
+                        report.merge(part);
+                    }
+                }
+                if Instant::now() < hard
+                    && pool::all_seeds_complete(seeds, &sources, expanded)
+                    && pool::open_count(pool) < DRIFT_THRESHOLD
+                {
+                    let drift = pool::drift_seeds(
+                        self.database.as_ref(),
+                        served_history,
+                        expanded,
+                        &sources,
+                    )
+                    .await?;
+                    if !drift.is_empty() {
+                        let part = pool::expand(
+                            Arc::clone(&self.source),
+                            user,
+                            session,
+                            &drift,
+                            DRIFT_WEIGHT,
+                            expanded,
+                            pool,
+                            exclusions,
+                            DRIFT_THRESHOLD,
+                            soft,
+                            hard,
+                        )
+                        .await;
+                        report.merge(part);
+                    }
+                }
             }
-            if !self.track_allowed(user, track_id, now).await? {
-                pool[position].state = CandidateState::Dropped;
-                continue;
-            }
-            pool[position].state = CandidateState::Served;
-            pool[position].track = Some(track_id);
-            chosen.insert(track_id);
-            let row = ServedRow {
-                track_id,
-                dedupe_key: key,
-                artist_keys: keys.clone(),
-            };
-            history.push(keys);
-            served_history.push(row.clone());
-            output.push(row);
         }
-        Ok(output)
+
+        let mut skipped: HashSet<usize> = HashSet::new();
+        let mut chosen: HashSet<Uuid> = HashSet::new();
+        let mut rows: Vec<ServedRow> = Vec::new();
+        let mut attempts = 0usize;
+        let max_attempts = (count as usize).saturating_mul(SELECT_ATTEMPT_FACTOR);
+        let deadline = Instant::now() + Duration::from_millis(SELECT_DEADLINE_MS);
+        let mut unresolved = 0usize;
+        let mut failed_lookups = 0usize;
+
+        while rows.len() < count as usize && attempts < max_attempts && Instant::now() < deadline {
+            let remaining = count as usize - rows.len();
+            let mut simulated = history.clone();
+            let mut batch_skip = skipped.clone();
+            let mut picked: Vec<(usize, bool)> = Vec::new();
+            while picked.len() < remaining {
+                let Some((index, relaxed)) = select::pick(pool, &simulated, spacing, &batch_skip)
+                else {
+                    break;
+                };
+                simulated.push(pool[index].artist_keys.clone());
+                batch_skip.insert(index);
+                picked.push((index, relaxed));
+            }
+            if picked.is_empty() {
+                break;
+            }
+            let mut outcomes: Vec<(usize, bool, Resolved)> = Vec::with_capacity(picked.len());
+            for chunk in picked.chunks(RESOLVE_CONCURRENCY) {
+                let futures = chunk.iter().map(|&(index, relaxed)| {
+                    let source = Arc::clone(&self.source);
+                    let track = pool[index].track;
+                    let suggestion = SuggestedTrack {
+                        title: pool[index].title.clone(),
+                        artists: pool[index].artists.clone(),
+                        album: pool[index].album.clone(),
+                        duration_ms: pool[index].duration_ms,
+                        ids: pool[index].ids.clone(),
+                        score: None,
+                    };
+                    async move {
+                        let resolved = match track {
+                            Some(track_id) => Resolved::Found(track_id),
+                            None => match source.resolve_track(&suggestion).await {
+                                Ok(Some(entity)) => Resolved::Found(entity.uuid()),
+                                Ok(None) => Resolved::NotFound,
+                                Err(error) => Resolved::Failed(error),
+                            },
+                        };
+                        (index, relaxed, resolved)
+                    }
+                });
+                let mut group = futures_util::future::join_all(futures).await;
+                outcomes.append(&mut group);
+            }
+            for (index, relaxed, resolved) in outcomes {
+                attempts += 1;
+                match resolved {
+                    Resolved::Failed(error) => {
+                        tracing::debug!(%error, %user, "a radio candidate could not be resolved");
+                        failed_lookups += 1;
+                        skipped.insert(index);
+                    }
+                    Resolved::NotFound => {
+                        unresolved += 1;
+                        pool[index].state = CandidateState::Dropped;
+                    }
+                    Resolved::Found(track_id) => {
+                        if exclusions.ids.contains(&track_id) || chosen.contains(&track_id) {
+                            pool[index].state = CandidateState::Dropped;
+                            continue;
+                        }
+                        if !self.track_allowed(user, track_id, now).await? {
+                            pool[index].state = CandidateState::Dropped;
+                            continue;
+                        }
+                        let keys = pool[index].artist_keys.clone();
+                        if !relaxed && select::conflicts_recent(&keys, history, spacing) {
+                            pool[index].track = Some(track_id);
+                            skipped.insert(index);
+                            continue;
+                        }
+                        pool[index].state = CandidateState::Served;
+                        pool[index].track = Some(track_id);
+                        chosen.insert(track_id);
+                        let row = ServedRow {
+                            track_id,
+                            dedupe_key: pool[index].key.clone(),
+                            artist_keys: keys.clone(),
+                        };
+                        history.push(keys);
+                        served_history.push(row.clone());
+                        rows.push(row);
+                    }
+                }
+            }
+        }
+        Ok(BatchOutcome {
+            rows,
+            report,
+            unresolved,
+            failed_lookups,
+            fallback,
+        })
     }
 
     /// Reports whether a resolved track may be served.
@@ -771,5 +1134,76 @@ impl RadioService {
     ) -> Result<Vec<RadioStation>, RadioError> {
         let mut connection = self.database.readers().acquire().await?;
         stations::stations(&mut connection, user, now, window_days, limit).await
+    }
+}
+
+/// Returns milliseconds elapsed since `started_at`, rounded down.
+fn elapsed_ms(started_at: Instant) -> u64 {
+    u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Logs one radio batch's outcome at info or warning level.
+///
+/// # Parameters
+///
+/// - `failed`: when `true` the line is logged at warning level.
+/// - `user`, `session`, `kind`, `seeds`: the request identity.
+/// - `report`: the expansion counters.
+/// - `candidates`, `served`, `unresolved`, `failed_lookups`, `fallback`: the
+///   batch counters.
+/// - `elapsed_ms`: how long the batch took.
+#[allow(clippy::too_many_arguments)]
+fn log_batch(
+    failed: bool,
+    user: Uuid,
+    session: Uuid,
+    kind: RadioSeedKind,
+    seeds: usize,
+    report: ExpansionReport,
+    candidates: usize,
+    served: usize,
+    unresolved: usize,
+    failed_lookups: usize,
+    fallback: bool,
+    elapsed_ms: u64,
+) {
+    if failed {
+        tracing::warn!(
+            %user,
+            %session,
+            kind = kind.as_str(),
+            seeds,
+            asked = report.asked,
+            answered = report.answered,
+            empty = report.empty,
+            failed = report.failed,
+            pending = report.pending,
+            candidates,
+            served,
+            unresolved,
+            failed_lookups,
+            fallback,
+            elapsed_ms,
+            "built a radio batch"
+        );
+    } else {
+        tracing::info!(
+            %user,
+            %session,
+            kind = kind.as_str(),
+            seeds,
+            asked = report.asked,
+            answered = report.answered,
+            empty = report.empty,
+            failed = report.failed,
+            pending = report.pending,
+            candidates,
+            served,
+            unresolved,
+            failed_lookups,
+            fallback,
+            elapsed_ms,
+            "built a radio batch"
+        );
     }
 }

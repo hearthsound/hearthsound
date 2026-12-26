@@ -109,6 +109,216 @@ fn carries_edition_word(text: &str) -> bool {
     EDITION_WORDS.iter().any(|word| folded.contains(word))
 }
 
+/// Strips featured-artist credits from a title before folding it.
+///
+/// A bracket group whose content names featured artists (`(feat. ...)`,
+/// `[ft. ...]`, `(with ...)`) and a trailing ` feat. ...`, ` ft. ...` or
+/// ` featuring ...` are dropped, and what remains is folded by [`base_title`].
+/// Featured credits are not part of the work's title, so two providers that
+/// spell the same song with and without its guest credits must agree.
+///
+/// # Parameters
+///
+/// - `text`: the display title.
+///
+/// # Returns
+///
+/// The folded title without featured-artist credits or edition suffixes.
+///
+/// # Examples
+///
+/// ```
+/// use hearthsound_catalog::normalize::song_title;
+///
+/// assert_eq!(song_title("Money Trees (feat. Jay Rock)"), "money trees");
+/// assert_eq!(song_title("Money Trees feat. Jay Rock"), "money trees");
+/// assert_eq!(song_title("Song (Live)"), "song live");
+/// ```
+pub fn song_title(text: &str) -> String {
+    base_title(&without_feature_credit(text))
+}
+
+/// Reports whether one title and its artists name the same song as another.
+///
+/// Two texts name the same song when their [`song_title`] values are equal and
+/// non-empty and at least one credited artist matches: the folded names are
+/// equal, or one contains the other as a whole-word sequence. A featured
+/// credit folded into the artist name therefore still matches the primary
+/// artist, while two different artists who share an initial word do not.
+///
+/// # Parameters
+///
+/// - `title_a`, `artists_a`: one song's title and credited artists.
+/// - `title_b`, `artists_b`: the other song's title and credited artists.
+///
+/// # Returns
+///
+/// `true` when both name the same song by the same artist.
+///
+/// # Examples
+///
+/// ```
+/// use hearthsound_catalog::normalize::same_song;
+///
+/// let a = vec!["Kendrick Lamar".to_owned()];
+/// let b = vec!["Kendrick Lamar feat. Jay Rock".to_owned()];
+/// assert!(same_song("Money Trees (feat. Jay Rock)", &a, "Money Trees", &b));
+/// assert!(!same_song(
+///     "Maps",
+///     &["Yeah Yeah Yeahs".to_owned()],
+///     "Maps",
+///     &["Maroon 5".to_owned()],
+/// ));
+/// ```
+pub fn same_song(title_a: &str, artists_a: &[String], title_b: &str, artists_b: &[String]) -> bool {
+    let left = song_title(title_a);
+    if left.is_empty() || left != song_title(title_b) {
+        return false;
+    }
+    artists_a.iter().any(|artist_a| {
+        artists_b
+            .iter()
+            .any(|artist_b| artist_names_match(artist_a, artist_b))
+    })
+}
+
+/// Reports whether two artist names name the same artist.
+///
+/// # Parameters
+///
+/// - `a`, `b`: the display artist names.
+///
+/// # Returns
+///
+/// `true` when the folded names are equal or one contains the other as a
+/// whole-word sequence.
+fn artist_names_match(a: &str, b: &str) -> bool {
+    let a = normalize(a);
+    let b = normalize(b);
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    let padded_a = format!(" {a} ");
+    let padded_b = format!(" {b} ");
+    padded_a.contains(&padded_b) || padded_b.contains(&padded_a)
+}
+
+/// Removes featured-artist credits from a title.
+///
+/// # Parameters
+///
+/// - `text`: the display title.
+///
+/// # Returns
+///
+/// The title without bracket groups or a trailing suffix that credits featured
+/// artists.
+fn without_feature_credit(text: &str) -> String {
+    let mut stripped = String::with_capacity(text.len());
+    let mut chars = text.char_indices().peekable();
+    while let Some((_, ch)) = chars.next() {
+        let close = match ch {
+            '(' => Some(')'),
+            '[' => Some(']'),
+            _ => None,
+        };
+        if let Some(close) = close {
+            let content_start = chars.peek().map_or(text.len(), |(index, _)| *index);
+            let end = text[content_start..]
+                .find(close)
+                .map(|offset| content_start + offset);
+            if let Some(end) = end
+                && starts_with_feature_credit(&text[content_start..end])
+            {
+                while let Some(&(_, next)) = chars.peek() {
+                    chars.next();
+                    if next == close {
+                        break;
+                    }
+                }
+                continue;
+            }
+        }
+        stripped.push(ch);
+    }
+    match trailing_feature_credit(&stripped) {
+        Some(cut) => stripped[..cut].trim_end().to_owned(),
+        None => stripped,
+    }
+}
+
+/// Reports whether bracket content names featured artists.
+///
+/// # Parameters
+///
+/// - `content`: the text inside the brackets.
+///
+/// # Returns
+///
+/// `true` when the trimmed, lowercased content starts with `feat`, `ft`,
+/// `featuring` or `with`.
+fn starts_with_feature_credit(content: &str) -> bool {
+    let lower = content.trim().to_ascii_lowercase();
+    for word in ["featuring", "feat", "ft", "with"] {
+        if let Some(rest) = lower.strip_prefix(word)
+            && (rest.is_empty() || rest.starts_with([' ', '.', ',', ':', ';', '-', '(', '[']))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Finds the position where a trailing featured-artist credit starts.
+///
+/// # Parameters
+///
+/// - `text`: the title.
+///
+/// # Returns
+///
+/// The byte offset of the whitespace before `feat`, `ft` or `featuring`, when
+/// the title carries one at word boundaries.
+fn trailing_feature_credit(text: &str) -> Option<usize> {
+    for (index, ch) in text.char_indices() {
+        if ch != ' ' && ch != '\t' {
+            continue;
+        }
+        if trailing_credit_word(&text[index + 1..]) {
+            return Some(index);
+        }
+    }
+    None
+}
+
+/// Reports whether text starts with a featured-artist keyword at a word
+/// boundary.
+///
+/// # Parameters
+///
+/// - `rest`: the text after the whitespace.
+///
+/// # Returns
+///
+/// `true` when `rest` starts with `featuring`, `feat` or `ft`, alone or
+/// followed by whitespace or punctuation.
+fn trailing_credit_word(rest: &str) -> bool {
+    let rest_lower = rest.to_ascii_lowercase();
+    for word in ["featuring", "feat", "ft"] {
+        if let Some(after) = rest_lower.strip_prefix(word) {
+            return after.is_empty()
+                || after
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| matches!(ch, ' ' | '\t' | '.' | ':' | ','));
+        }
+    }
+    false
+}
+
 /// Folds a title or an artist name into the form deduplication compares.
 ///
 /// The pipeline is: lowercase, NFKD compatibility decomposition with combining
@@ -213,5 +423,43 @@ mod tests {
         assert_eq!(base_title("Song (Live)"), "song live");
         assert_eq!(base_title("Song (Deluxe Edition)"), "song");
         assert_eq!(base_title("Song (Live) (Deluxe)"), "song live");
+    }
+
+    #[test]
+    fn song_titles_drop_featured_credits_and_editions() {
+        assert_eq!(song_title("Money Trees (feat. Jay Rock)"), "money trees");
+        assert_eq!(song_title("Money Trees [ft. Jay Rock]"), "money trees");
+        assert_eq!(song_title("Money Trees feat. Jay Rock"), "money trees");
+        assert_eq!(song_title("Money Trees ft. Jay Rock"), "money trees");
+        assert_eq!(song_title("Money Trees featuring Jay Rock"), "money trees");
+        assert_eq!(
+            song_title("Money Trees (feat. Jay Rock) (Remastered 2012)"),
+            "money trees"
+        );
+        assert_eq!(song_title("Song (Live)"), "song live");
+        assert_eq!(song_title("Numb (Remastered)"), "numb");
+    }
+
+    #[test]
+    fn same_song_requires_matching_title_and_artist() {
+        let kendrick = vec!["Kendrick Lamar".to_owned()];
+        let kendrick_credit = vec!["Kendrick Lamar feat. Jay Rock".to_owned()];
+        let yyy = vec!["Yeah Yeah Yeahs".to_owned()];
+        let maroon = vec!["Maroon 5".to_owned()];
+        let adam_ant = vec!["Adam Ant".to_owned()];
+        let adam_ants = vec!["Adam & The Ants".to_owned()];
+
+        assert!(same_song(
+            "Money Trees (feat. Jay Rock)",
+            &kendrick,
+            "Money Trees",
+            &kendrick_credit
+        ));
+        assert!(same_song("Maps", &yyy, "Maps", &yyy));
+        assert!(!same_song("Maps", &yyy, "Maps", &maroon));
+        assert!(!same_song("Maps", &yyy, "Maps", &[]));
+        assert!(!same_song("", &yyy, "", &yyy));
+        assert!(same_song("Maps", &yyy, "Maps (Remastered)", &yyy));
+        assert!(!same_song("Song", &adam_ant, "Song", &adam_ants));
     }
 }

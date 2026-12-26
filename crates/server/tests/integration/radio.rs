@@ -251,3 +251,45 @@ async fn recommended_stations_list_an_artist_after_three_plays() {
     assert_eq!(artist["kind"], "artist");
     assert!(artist["id"].as_str().unwrap().starts_with("ar_"));
 }
+
+#[tokio::test]
+async fn failing_music_sources_answer_radio_unavailable() {
+    let fixture = Fixture::new().await;
+    install_layers(
+        &fixture,
+        json!({ "endpoint": "http://127.0.0.1:9", "failDiscovery": true }),
+    )
+    .await;
+    let library = LibraryRepository::new(fixture.services.database());
+    let track = library
+        .insert_track(
+            &TrackInput::new("Seed Song", hearthsound_core::Availability::Remote),
+            &[ArtistCredit::new("Seed Artist", "main")],
+            &[],
+        )
+        .await
+        .unwrap();
+    let track_id =
+        hearthsound_core::EntityId::from_uuid(hearthsound_core::IdPrefix::Track, track.uuid())
+            .to_string();
+    let response = request(
+        &fixture,
+        &fixture.api_key,
+        Method::POST,
+        "/api/v1/radio",
+        Some(json!({
+            "seed": { "kind": "queue", "tracks": [track_id] }
+        })),
+    )
+    .await;
+    let body = assert_problem(
+        response,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "radio-unavailable",
+    )
+    .await;
+    assert_eq!(
+        body["detail"],
+        "The music sources did not answer. Try again in a moment."
+    );
+}

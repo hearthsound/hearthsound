@@ -348,8 +348,16 @@ async fn radio_options(state: &NativeState, user: Uuid) -> RadioOptions {
             server
         }
     };
+    let recent_days = match state.settings().current().get(keys::RADIO_RECENT_DAYS) {
+        Ok(value) => value,
+        Err(error) => {
+            tracing::warn!(user = %user, %error, "could not read radio recent days; using 30");
+            FALLBACK_RECENT_DAYS
+        }
+    };
     RadioOptions {
         artist_spacing: u32::try_from(spacing).unwrap_or(4).clamp(1, 10),
+        recent_days: u32::try_from(recent_days).unwrap_or(30).clamp(1, 365),
     }
 }
 
@@ -368,6 +376,9 @@ fn radio_problem(error: RadioError, context: &str) -> Problem {
         RadioError::NotFound => Problem::not_found("No such radio seed or session."),
         RadioError::Invalid(detail) => Problem::invalid_request(detail),
         RadioError::Empty => Problem::radio_empty("No similar music was found for this radio."),
+        RadioError::Unavailable => {
+            Problem::radio_unavailable("The music sources did not answer. Try again in a moment.")
+        }
         RadioError::Database(_)
         | RadioError::Catalog(_)
         | RadioError::Library(_)
@@ -441,7 +452,8 @@ fn station_subtitle(names: &[String]) -> String {
 /// Answers `invalid-request` (400) for an unknown seed kind, a missing seed
 /// field, a wrong id prefix or a count outside 1..=25, `not-found` (404) when
 /// the seed row does not exist, `radio-empty` (422) when discovery found
-/// nothing, and `internal` when a read fails.
+/// nothing, `radio-unavailable` (503) when the music sources did not answer,
+/// and `internal` when a read fails.
 #[utoipa::path(
     post,
     path = "/api/v1/radio",
@@ -453,6 +465,7 @@ fn station_subtitle(names: &[String]) -> String {
         (status = 401, description = "No valid credential", body = Problem, content_type = "application/problem+json"),
         (status = 404, description = "The seed row does not exist", body = Problem, content_type = "application/problem+json"),
         (status = 422, description = "No similar music was found", body = Problem, content_type = "application/problem+json"),
+        (status = 503, description = "The music sources did not answer", body = Problem, content_type = "application/problem+json"),
     ),
     security(("bearer" = []), ("session" = []))
 )]
@@ -499,8 +512,9 @@ pub async fn start_radio(
 /// # Errors
 ///
 /// Answers `invalid-request` (400) for a count outside 1..=25, `not-found`
-/// (404) for an unknown, foreign or expired session, and `internal` when a
-/// read fails.
+/// (404) for an unknown, foreign or expired session,
+/// `radio-unavailable` (503) when the music sources did not answer and nothing
+/// could be served, and `internal` when a read fails.
 #[utoipa::path(
     post,
     path = "/api/v1/radio/{id}/tracks",
@@ -512,6 +526,7 @@ pub async fn start_radio(
         (status = 400, description = "An invalid count", body = Problem, content_type = "application/problem+json"),
         (status = 401, description = "No valid credential", body = Problem, content_type = "application/problem+json"),
         (status = 404, description = "No such session belongs to the caller", body = Problem, content_type = "application/problem+json"),
+        (status = 503, description = "The music sources did not answer", body = Problem, content_type = "application/problem+json"),
     ),
     security(("bearer" = []), ("session" = []))
 )]

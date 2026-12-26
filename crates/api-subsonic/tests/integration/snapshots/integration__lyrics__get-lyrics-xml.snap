@@ -2,5 +2,5 @@
 source: crates/api-subsonic/tests/integration/lyrics.rs
 expression: xml.body.clone()
 ---
-<subsonic-response xmlns="http://subsonic.org/restapi" status="ok" version="1.16.1" type="hearthsound" serverVersion="0.7.0" openSubsonic="true"><lyrics artist="The Cardinals" title="Zero">First line
+<subsonic-response xmlns="http://subsonic.org/restapi" status="ok" version="1.16.1" type="hearthsound" serverVersion="0.7.1" openSubsonic="true"><lyrics artist="The Cardinals" title="Zero">First line
 Second line</lyrics></subsonic-response>

@@ -78,7 +78,7 @@ pub use fields::{LayerOrder, Precedence};
 pub use identity::{IDENTITY_MATCH_THRESHOLD, IdentityRequest, IdentityService, ResolvedRecording};
 pub use images::{ImageService, ServedImage};
 pub use index::{Completeness, Indexer};
-pub use normalize::{DURATION_TOLERANCE_MS, base_title, normalize};
+pub use normalize::{DURATION_TOLERANCE_MS, base_title, normalize, same_song, song_title};
 pub use resolve::EntityResolver;
 pub use search::{ANSWER_TTL, SearchAnswer, SearchService};
 pub use service::CatalogService;

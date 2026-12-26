@@ -1,0 +1,1 @@
+ALTER TABLE radio_sessions ADD COLUMN seeds TEXT NOT NULL DEFAULT '[]';

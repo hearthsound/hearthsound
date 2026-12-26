@@ -33,6 +33,7 @@
 //! | `invalid-time` | 422 | the playlist refresh time is not a valid `HH:MM` |
 //! | `minute-not-allowed` | 422 | an hour-precision plugin takes only whole hours |
 //! | `radio-empty` | 422 | no discovery answer produced a track for the station |
+//! | `radio-unavailable` | 503 | the music sources did not answer a radio station |
 //! | `wrong-link-method` | 409 | the account is linked by the other method |
 //! | `link-failed` | 422, 502 | the service refused to link the account |
 //! | `invalid-layer` | 422 | the layer cannot take these instances |
@@ -271,6 +272,16 @@ impl Problem {
             StatusCode::UNPROCESSABLE_ENTITY,
             "radio-empty",
             "Radio empty",
+            detail,
+        )
+    }
+
+    /// The music sources did not answer a radio station.
+    pub fn radio_unavailable(detail: impl Into<String>) -> Problem {
+        Problem::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "radio-unavailable",
+            "Radio unavailable",
             detail,
         )
     }

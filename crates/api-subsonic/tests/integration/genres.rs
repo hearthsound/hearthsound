@@ -5,6 +5,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use hearthsound_config::{SettingValue, keys};
+use hearthsound_core::Availability;
+use hearthsound_library::{ArtistCredit, LibraryRepository, TrackInput};
 use uuid::Uuid;
 
 use crate::common::seed::{Seeded, library};
@@ -480,16 +482,22 @@ async fn similar_songs_list_every_suggestion() {
     )
     .await;
     assert_ok(&similar);
+    let titles = song_titles(&similar.body, "similarSongs");
     assert_eq!(
-        song_titles(&similar.body, "similarSongs"),
-        vec![
-            "Zero".to_owned(),
-            "Fixture Song 2".to_owned(),
-            "Fixture Song 1".to_owned(),
-        ],
-        "the seed starts the list and duplicates appear once: {}",
+        titles.first().map(String::as_str),
+        Some("Zero"),
+        "the seed starts the list: {}",
         similar.body
     );
+    let mut rest = titles[1..].to_vec();
+    rest.sort();
+    assert_eq!(
+        rest,
+        vec!["Fixture Song 1".to_owned(), "Fixture Song 2".to_owned()],
+        "every distinct suggestion appears once: {}",
+        similar.body
+    );
+    assert_eq!(titles.len(), 3);
 }
 
 /// `getSimilarSongs2` seeds an artist station from its own top tracks and
@@ -528,10 +536,12 @@ async fn similar_songs_from_an_artist_include_artist_top_tracks() {
     )
     .await;
     assert_ok(&listed);
+    let mut titles = song_titles(&listed.body, "similarSongs2");
+    titles.sort();
     assert_eq!(
-        song_titles(&listed.body, "similarSongs2"),
+        titles,
         vec!["Fixture Song 1".to_owned(), "Fixture Song 2".to_owned()],
-        "the artists' tracks are interleaved once each: {}",
+        "the artists' top tracks fill the station: {}",
         listed.body
     );
 
@@ -766,28 +776,41 @@ async fn similar_songs_skip_disliked_and_recently_played() {
 #[tokio::test]
 async fn similar_songs_apply_artist_spacing() {
     let (fixture, seeded) = fixture().await;
+    let library = LibraryRepository::new(&fixture.database);
+    for (title, artist) in [
+        ("Fixture Song 1", "Same"),
+        ("Fixture Song 2", "Same"),
+        ("Fixture Song 3", "Bob"),
+        ("Fixture Song 4", "Cara"),
+    ] {
+        library
+            .insert_track(
+                &TrackInput::new(title, Availability::Remote),
+                &[ArtistCredit::new(artist, "main")],
+                &[],
+            )
+            .await
+            .unwrap();
+    }
+    let favored = serde_json::json!({
+        "similarTracks": [
+            { "title": "Fixture Song 1", "artists": ["Same"] },
+            { "title": "Fixture Song 2", "artists": ["Same"] },
+        ],
+    });
+    let others = serde_json::json!({
+        "similarTracks": [
+            { "title": "Fixture Song 3", "artists": ["Bob"] },
+            { "title": "Fixture Song 4", "artists": ["Cara"] },
+        ],
+    });
     fixture
-        .install_album_catalog(serde_json::json!({
-            "searchResults": [
-                { "text": "Fixture Song 1", "track": 1 },
-                { "text": "Fixture Song 2", "track": 2 },
-                { "text": "Fixture Song 3", "track": 3 },
-                { "text": "Fixture Song 4", "track": 4 },
-            ],
-        }))
-        .await;
-    fixture
-        .install_discovery_layer(&[(
-            "scrobble",
-            serde_json::json!({
-                "similarTracks": [
-                    { "title": "Fixture Song 1", "artists": ["Same"] },
-                    { "title": "Fixture Song 2", "artists": ["Same"] },
-                    { "title": "Fixture Song 3", "artists": ["Bob"] },
-                    { "title": "Fixture Song 4", "artists": ["Cara"] },
-                ],
-            }),
-        )])
+        .install_discovery_layer(&[
+            ("one", favored.clone()),
+            ("two", favored.clone()),
+            ("three", favored),
+            ("other", others),
+        ])
         .await;
     let app = fixture.app();
 

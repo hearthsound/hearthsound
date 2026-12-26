@@ -1201,7 +1201,7 @@ pub struct SuggestedArtist {
 }
 
 /// The track a similarity or popularity query is seeded with.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TrackSeed {
     /// The track title.
     pub title: String,

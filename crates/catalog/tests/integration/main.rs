@@ -7,6 +7,7 @@
 
 mod common;
 mod deadline;
+mod discovery;
 mod fields;
 mod identity;
 mod index;

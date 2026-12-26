@@ -171,6 +171,17 @@ async fn activity_tables_exist_and_reject_invalid_rows() {
         assert_eq!(count, 1, "the {table} table exists");
     }
 
+    let seeds_column: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pragma_table_info('radio_sessions') WHERE name = 'seeds'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        seeds_column, 1,
+        "the radio_sessions table carries its seed songs"
+    );
+
     sqlx::query(
         "INSERT INTO users (id, username, display_name, password_hash, created_at, updated_at)
          VALUES (x'01', 'echo', 'Echo', 'x', 0, 0)",

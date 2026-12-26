@@ -1,10 +1,12 @@
 //! Candidate pooling, scoring and exclusions for radio stations.
 //!
-//! Discovery lists are merged by normalized deduplication key. Each list
-//! contributes a rank-decayed score, and a candidate suggested by several lists
-//! sums their contributions. Scores get a small deterministic jitter keyed by
-//! the session and the candidate, so two sessions seeded alike do not produce
-//! the same order while one session stays reproducible.
+//! Every discovery source is asked for songs similar to each seed song. One
+//! list from one source for one seed contributes `weight / (20 + rank)` to
+//! every song it names (reciprocal rank fusion), summed per origin, so songs
+//! that several sources agree on or that are similar to several seeds rise.
+//! Scores get a small deterministic jitter keyed by the session and the
+//! candidate, so two sessions seeded alike do not produce the same order while
+//! one session stays reproducible.
 //!
 //! Library membership and storage availability never influence a candidate's
 //! score or its inclusion: only the playable check after resolution drops a
@@ -16,24 +18,26 @@
 //! `user_library` or `track_retention`. The only availability read is the
 //! unplayable check in [`super::RadioService`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
-use hearthsound_catalog::{base_title, normalize};
-use hearthsound_core::providers::{ArtistSeed, ExternalId, SuggestedArtist, SuggestedTrack};
+use futures_util::stream::{FuturesUnordered, StreamExt};
+use hearthsound_catalog::{normalize, song_title};
+use hearthsound_core::EntityKind;
+use hearthsound_core::providers::{ArtistSeed, ExternalId, SuggestedTrack};
 use hearthsound_db::Database;
 use serde::{Deserialize, Serialize};
 use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
+use tokio::time::Instant;
 use uuid::Uuid;
 
-use crate::radio::seed::{SeedData, top_collection_artists, vibe_seeds};
+use crate::radio::seed::{SeedSong, SeedTrack, decode_blob, load_seed_track};
 use crate::radio::{
-    DRIFT_LIMIT, DRIFT_SEEDS, POOL_MAX, RECENT_PLAYS_EXCLUDED, SCORE_JITTER, VIBE_SEEDS,
+    FALLBACK_ARTISTS, FALLBACK_SONGS, POOL_MAX, RANK_OFFSET, RECENT_PLAYS_EXCLUDED, SEED_WEIGHT,
+    SIMILAR_LIMIT,
 };
 use crate::radio::{RadioError, RadioSeedKind, RadioSource};
-
-/// How many days of listening feed the genre listener-artist list.
-const GENRE_LISTENING_DAYS: i64 = 30;
 
 /// A candidate's lifecycle in one radio session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +69,9 @@ pub(crate) struct Candidate {
     pub artist_keys: Vec<String>,
     /// The merged score.
     pub score: f32,
+    /// The summed contribution of each origin (seed key) to this candidate.
+    #[serde(default)]
+    pub origins: BTreeMap<String, f32>,
     /// The candidate's state.
     pub state: CandidateState,
     /// The stored track row, once resolved.
@@ -92,6 +99,32 @@ pub(crate) struct Exclusions {
     pub disliked_artist_names: HashSet<String>,
 }
 
+/// What one expansion call asked and how the sources answered.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ExpansionReport {
+    /// Lists spawned for seeds not yet expanded.
+    pub asked: usize,
+    /// Non-empty lists merged.
+    pub answered: usize,
+    /// Empty lists answered by a source.
+    pub empty: usize,
+    /// Lists that failed.
+    pub failed: usize,
+    /// Lists still running when the call stopped waiting.
+    pub pending: usize,
+}
+
+impl ExpansionReport {
+    /// Adds another report's counters into this one.
+    pub(crate) fn merge(&mut self, other: ExpansionReport) {
+        self.asked += other.asked;
+        self.answered += other.answered;
+        self.empty += other.empty;
+        self.failed += other.failed;
+        self.pending += other.pending;
+    }
+}
+
 /// Returns the normalized deduplication key of a track.
 ///
 /// # Parameters
@@ -101,9 +134,10 @@ pub(crate) struct Exclusions {
 ///
 /// # Returns
 ///
-/// The normalized primary artist, a unit separator, and the base title.
+/// The normalized primary artist, a unit separator, and the title without
+/// featured credits or edition suffixes.
 pub(crate) fn key_from_primary(primary_artist: &str, title: &str) -> String {
-    format!("{}\u{1f}{}", normalize(primary_artist), base_title(title))
+    format!("{}\u{1f}{}", normalize(primary_artist), song_title(title))
 }
 
 /// Returns the deduplication key of a suggested track.
@@ -137,6 +171,23 @@ pub(crate) fn artist_keys(artists: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// Returns the deterministic hash of a key in a session.
+///
+/// # Parameters
+///
+/// - `session`: the session id.
+/// - `key`: the string to order.
+///
+/// # Returns
+///
+/// The hash used for session jitter and the deterministic shuffle order.
+pub(crate) fn session_hash(session: Uuid, key: &str) -> u64 {
+    let mut hasher = std::hash::DefaultHasher::new();
+    session.hash(&mut hasher);
+    key.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// Returns the deterministic jitter multiplier for a candidate in a session.
 ///
 /// # Parameters
@@ -148,65 +199,130 @@ pub(crate) fn artist_keys(artists: &[String]) -> Vec<String> {
 ///
 /// A multiplier in `[1 - SCORE_JITTER, 1 + SCORE_JITTER)`.
 pub(crate) fn jitter_factor(session: Uuid, key: &str) -> f32 {
-    let mut hasher = std::hash::DefaultHasher::new();
-    session.hash(&mut hasher);
-    key.hash(&mut hasher);
-    let hash = hasher.finish();
+    let hash = session_hash(session, key);
     let unit = (hash >> 11) as f64 / ((1_u64 << 53) as f64);
-    (1.0 + f64::from(SCORE_JITTER) * (2.0 * unit - 1.0)) as f32
+    (1.0 + f64::from(crate::radio::SCORE_JITTER) * (2.0 * unit - 1.0)) as f32
 }
 
-/// Merges suggested tracks into a pool.
+/// Returns the jittered score of one candidate's origins.
+fn score_of(origins: &BTreeMap<String, f32>, session: Uuid, key: &str) -> f32 {
+    let total: f32 = origins.values().sum();
+    total * jitter_factor(session, key)
+}
+
+/// Merges one suggested track into a pool with one origin's contribution.
+#[allow(clippy::too_many_arguments)]
+fn merge_one(
+    pool: &mut Vec<Candidate>,
+    index: &mut HashMap<String, usize>,
+    suggestion: &SuggestedTrack,
+    origin: &str,
+    contribution: f32,
+    session: Uuid,
+    exclusions: &Exclusions,
+) {
+    let key = candidate_key(&suggestion.artists, &suggestion.title);
+    let keys = artist_keys(&suggestion.artists);
+    if exclusions.keys.contains(&key)
+        || keys
+            .iter()
+            .any(|name| exclusions.disliked_artist_names.contains(name))
+    {
+        return;
+    }
+    if let Some(&existing) = index.get(&key) {
+        let candidate = &mut pool[existing];
+        *candidate.origins.entry(origin.to_owned()).or_insert(0.0) += contribution;
+        candidate.score = score_of(&candidate.origins, session, &candidate.key);
+        return;
+    }
+    let mut origins = BTreeMap::new();
+    origins.insert(origin.to_owned(), contribution);
+    let score = score_of(&origins, session, &key);
+    let position = pool.len();
+    index.insert(key.clone(), position);
+    pool.push(Candidate {
+        key,
+        title: suggestion.title.clone(),
+        artists: suggestion.artists.clone(),
+        album: suggestion.album.clone(),
+        duration_ms: suggestion.duration_ms,
+        ids: suggestion.ids.clone(),
+        artist_keys: keys,
+        score,
+        origins,
+        state: CandidateState::Open,
+        track: None,
+    });
+}
+
+/// Merges one discovery list into a pool for one seed.
 ///
 /// # Parameters
 ///
-/// - `pool`: the candidate list.
-/// - `index`: the key-to-index map of `pool`.
+/// - `pool`, `index`: the candidate pool and its key-to-index map.
 /// - `suggestions`: the list's suggestions in rank order.
-/// - `weight`: the list's weight.
-/// - `session`: when set, the jitter multiplier to apply to each contribution.
+/// - `origin`: the seed key the list belongs to.
+/// - `weight`: the seed list's weight.
+/// - `session`: the session id, for deterministic jitter.
 /// - `exclusions`: the call's exclusions, applied before a new candidate enters.
 pub(crate) fn merge_suggestions(
     pool: &mut Vec<Candidate>,
     index: &mut HashMap<String, usize>,
-    suggestions: Vec<SuggestedTrack>,
+    suggestions: &[SuggestedTrack],
+    origin: &str,
     weight: f32,
-    session: Option<Uuid>,
+    session: Uuid,
     exclusions: &Exclusions,
 ) {
-    let total = suggestions.len() as f32;
-    for (rank, suggestion) in suggestions.into_iter().enumerate() {
-        let key = candidate_key(&suggestion.artists, &suggestion.title);
-        let keys = artist_keys(&suggestion.artists);
-        if exclusions.keys.contains(&key)
-            || keys
-                .iter()
-                .any(|name| exclusions.disliked_artist_names.contains(name))
-        {
-            continue;
-        }
-        let mut score = weight * (1.0 - rank as f32 / (total + 1.0));
-        if let Some(session) = session {
-            score *= jitter_factor(session, &key);
-        }
-        if let Some(&existing) = index.get(&key) {
-            pool[existing].score += score;
-            continue;
-        }
-        let position = pool.len();
-        index.insert(key.clone(), position);
-        pool.push(Candidate {
-            key,
-            title: suggestion.title,
-            artists: suggestion.artists,
-            album: suggestion.album,
-            duration_ms: suggestion.duration_ms,
-            ids: suggestion.ids,
-            artist_keys: keys,
-            score,
-            state: CandidateState::Open,
-            track: None,
-        });
+    for (rank, suggestion) in suggestions.iter().enumerate() {
+        let contribution = weight / (RANK_OFFSET + rank as f32);
+        merge_one(
+            pool,
+            index,
+            suggestion,
+            origin,
+            contribution,
+            session,
+            exclusions,
+        );
+    }
+}
+
+/// Merges direct candidates (genre top tracks) into a pool.
+///
+/// Each candidate's origin is its own key, so a direct candidate is not
+/// penalised by sharing an origin with another song.
+///
+/// # Parameters
+///
+/// - `pool`: the candidate pool.
+/// - `suggestions`: the candidates in rank order.
+/// - `session`: the session id, for deterministic jitter.
+/// - `exclusions`: the call's exclusions.
+pub(crate) fn merge_direct(
+    pool: &mut Vec<Candidate>,
+    suggestions: &[SuggestedTrack],
+    session: Uuid,
+    exclusions: &Exclusions,
+) {
+    let mut index: HashMap<String, usize> = pool
+        .iter()
+        .enumerate()
+        .map(|(position, candidate)| (candidate.key.clone(), position))
+        .collect();
+    for (rank, suggestion) in suggestions.iter().enumerate() {
+        let origin = candidate_key(&suggestion.artists, &suggestion.title);
+        let contribution = SEED_WEIGHT / (RANK_OFFSET + rank as f32);
+        merge_one(
+            pool,
+            &mut index,
+            suggestion,
+            &origin,
+            contribution,
+            session,
+            exclusions,
+        );
     }
 }
 
@@ -236,9 +352,7 @@ async fn recent_track_ids(
     .bind(RECENT_PLAYS_EXCLUDED as i64)
     .fetch_all(&mut *conn)
     .await?;
-    rows.iter()
-        .map(|bytes| super::seed::decode_blob(bytes))
-        .collect()
+    rows.iter().map(|bytes| decode_blob(bytes)).collect()
 }
 
 /// Reads deduplication keys for stored track ids.
@@ -351,455 +465,604 @@ pub(crate) async fn exclusions(
     })
 }
 
-/// Returns the listener's most played artists in a genre over recent days.
-///
-/// # Parameters
-///
-/// - `database`: the open database.
-/// - `user`: the listener.
-/// - `genre`: the folded genre name.
-/// - `now`: the current time in unix milliseconds.
-///
-/// # Returns
-///
-/// Up to three artists with their identifiers.
-///
-/// # Errors
-///
-/// Returns [`RadioError`] when a read fails.
-async fn genre_listener_artists(
-    database: &Database,
-    user: Uuid,
-    genre: &str,
-    now: i64,
-) -> Result<Vec<ArtistSeed>, RadioError> {
-    let cutoff = now - GENRE_LISTENING_DAYS * 86_400_000;
-    let mut connection = database.readers().acquire().await?;
-    let rows: Vec<(Vec<u8>, String)> = sqlx::query_as(
-        "SELECT ta.artist_id, ar.name \
-         FROM plays p \
-         JOIN tracks t ON t.id = p.track_id \
-         JOIN track_artists ta ON ta.track_id = p.track_id AND ta.position = 0 \
-         JOIN artists ar ON ar.id = ta.artist_id \
-         WHERE p.user_id = ? AND p.audio_delivered = 1 AND p.started_at >= ? \
-           AND (EXISTS (SELECT 1 FROM track_genres tg JOIN genres g ON g.id = tg.genre_id \
-                        WHERE tg.track_id = t.id AND g.name = ?) \
-             OR EXISTS (SELECT 1 FROM album_genres ag JOIN genres g ON g.id = ag.genre_id \
-                        WHERE ag.album_id = t.album_id AND g.name = ?)) \
-         GROUP BY ta.artist_id, ar.name \
-         ORDER BY COUNT(*) DESC, MAX(p.started_at) DESC, ta.artist_id LIMIT 3",
-    )
-    .bind(user.as_bytes().as_slice())
-    .bind(cutoff)
-    .bind(genre)
-    .bind(genre)
-    .fetch_all(&mut *connection)
-    .await?;
-    let mut artists = Vec::with_capacity(rows.len());
-    for (bytes, name) in rows {
-        let id = super::seed::decode_blob(&bytes)?;
-        let ids = hearthsound_library::external_ids::ids_of(
-            &mut connection,
-            hearthsound_core::EntityKind::Artist,
-            id,
-        )
-        .await?;
-        artists.push(ArtistSeed { name, ids });
-    }
-    Ok(artists)
+/// Returns the expansion marker of one seed and source pair.
+fn expand_key(seed_key: &str, source: &str) -> String {
+    format!("{seed_key}\u{1f}{source}")
 }
 
-/// Fetches artist suggestions, logging and swallowing a failed call.
+/// Reports whether one seed and source pair was answered.
+fn seeds_expanded(expanded: &[String], seed_key: &str, source: &str) -> bool {
+    let marker = expand_key(seed_key, source);
+    expanded.iter().any(|entry| entry == &marker)
+}
+
+/// Reports whether one seed song has any answered source list.
 ///
 /// # Parameters
 ///
-/// - `user`: the listener, for the log field.
-/// - `query`: the query name, for the log field.
-/// - `result`: the call's answer.
+/// - `song`: the seed song.
+/// - `sources`: the discovery source slugs.
+/// - `expanded`: the answered seed-source markers.
+pub(crate) fn seed_has_any_expanded(
+    song: &SeedSong,
+    sources: &[String],
+    expanded: &[String],
+) -> bool {
+    sources
+        .iter()
+        .any(|source| seeds_expanded(expanded, &song.key, source))
+}
+
+/// Reports whether one seed song has an answer from every source.
 ///
-/// # Returns
+/// # Parameters
 ///
-/// The artists, or an empty list when the call failed.
-fn artists_or_empty(
-    user: Uuid,
-    query: &'static str,
-    result: Result<Vec<SuggestedArtist>, RadioError>,
-) -> Vec<SuggestedArtist> {
-    match result {
-        Ok(artists) => artists,
-        Err(error) => {
-            tracing::debug!(
-                %error,
-                %user,
-                query,
-                "a discovery query failed while building a radio station"
-            );
-            Vec::new()
+/// - `song`: the seed song.
+/// - `sources`: the discovery source slugs.
+/// - `expanded`: the answered seed-source markers.
+pub(crate) fn seed_is_complete(song: &SeedSong, sources: &[String], expanded: &[String]) -> bool {
+    sources
+        .iter()
+        .all(|source| seeds_expanded(expanded, &song.key, source))
+}
+
+/// Reports whether every seed song was answered by every source.
+pub(crate) fn all_seeds_complete(
+    seeds: &[SeedSong],
+    sources: &[String],
+    expanded: &[String],
+) -> bool {
+    seeds
+        .iter()
+        .all(|song| seed_is_complete(song, sources, expanded))
+}
+
+/// Counts the open candidates in a pool.
+pub(crate) fn open_count(pool: &[Candidate]) -> usize {
+    pool.iter()
+        .filter(|candidate| candidate.state == CandidateState::Open)
+        .count()
+}
+
+/// Sorts a pool best first and keeps at most [`POOL_MAX`] open candidates.
+///
+/// Every served and dropped candidate is kept so their state and track remain
+/// part of the session; open candidates past the cap are discarded. Ties are
+/// broken by key so arrival order never changes the result.
+///
+/// # Parameters
+///
+/// - `pool`: the pool to sort and truncate in place.
+pub(crate) fn finalize(pool: &mut Vec<Candidate>) {
+    pool.sort_by(|left, right| {
+        right
+            .score
+            .total_cmp(&left.score)
+            .then_with(|| left.key.cmp(&right.key))
+    });
+    let mut open = 0usize;
+    pool.retain(|candidate| {
+        if candidate.state != CandidateState::Open {
+            return true;
         }
-    }
-}
-
-/// Fetches and merges one track list, logging and swallowing a failed call.
-///
-/// # Parameters
-///
-/// - `user`: the listener, for the log field.
-/// - `query`: the query name, for the log field.
-/// - `result`: the call's answer.
-/// - `pool`, `index`, `weight`, `exclusions`: the merge inputs.
-#[allow(clippy::too_many_arguments)]
-fn merge_track_result(
-    user: Uuid,
-    query: &'static str,
-    result: Result<Vec<SuggestedTrack>, RadioError>,
-    pool: &mut Vec<Candidate>,
-    index: &mut HashMap<String, usize>,
-    weight: f32,
-    exclusions: &Exclusions,
-) {
-    match result {
-        Ok(tracks) => merge_suggestions(pool, index, tracks, weight, None, exclusions),
-        Err(error) => {
-            tracing::debug!(
-                %error,
-                %user,
-                query,
-                "a discovery query failed while building a radio station"
-            );
+        if open >= POOL_MAX {
+            return false;
         }
-    }
+        open += 1;
+        true
+    });
 }
 
-/// Builds the initial candidate pool of a station.
+/// The pending answer of one spawned similar-tracks lookup.
+type ExpandAnswer = (usize, usize, Result<Vec<SuggestedTrack>, RadioError>);
+
+/// Asks every discovery source about a round of seed songs.
+///
+/// Every seed and source pair not yet in `expanded` is spawned concurrently.
+/// The call collects answers until all finish, until the soft deadline has
+/// passed with at least `target_open` open candidates, or until the hard
+/// deadline. Unfinished tasks keep running after the call returns and fill the
+/// answer cache for a later call. Finished answers are merged in seed order
+/// then source order, so arrival order never changes the result.
 ///
 /// # Parameters
 ///
 /// - `source`: the discovery source.
-/// - `database`: the open database, for the genre listener-artist lookup.
-/// - `user`: the listener.
-/// - `session`: the session id, used for deterministic jitter.
-/// - `seed`: the read seed data.
+/// - `user`: the listener, for log fields.
+/// - `session`: the session id, for deterministic jitter.
+/// - `seeds`: the seed songs to expand.
+/// - `weight`: the weight of each seed list (`1.0` for seeds, `0.5` for drift).
+/// - `expanded`: the answered seed-source markers, appended to on success.
+/// - `pool`: the candidate pool to merge into.
 /// - `exclusions`: the call's exclusions.
-/// - `now`: the current time in unix milliseconds.
+/// - `target_open`: open candidates enough to satisfy the caller.
+/// - `soft_deadline`: the time after which enough open candidates stop the wait.
+/// - `hard_deadline`: the latest time the call waits for answers.
 ///
 /// # Returns
 ///
-/// The jittered, filtered, sorted and truncated candidate pool.
+/// The asked, answered, empty, failed and pending counts.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn expand(
+    source: Arc<dyn RadioSource>,
+    user: Uuid,
+    session: Uuid,
+    seeds: &[SeedSong],
+    weight: f32,
+    expanded: &mut Vec<String>,
+    pool: &mut Vec<Candidate>,
+    exclusions: &Exclusions,
+    target_open: usize,
+    soft_deadline: Instant,
+    hard_deadline: Instant,
+) -> ExpansionReport {
+    let sources = source.similar_track_sources();
+    if seeds.is_empty() || sources.is_empty() {
+        return ExpansionReport::default();
+    }
+    let mut tasks = FuturesUnordered::new();
+    let mut asked = 0usize;
+    for (seed_idx, seed) in seeds.iter().enumerate() {
+        for (src_idx, source_slug) in sources.iter().enumerate() {
+            if seeds_expanded(expanded, &seed.key, source_slug) {
+                continue;
+            }
+            asked += 1;
+            let task_source = Arc::clone(&source);
+            let slug = source_slug.clone();
+            let track = seed.track.clone();
+            tasks.push(tokio::spawn(async move {
+                let result = task_source
+                    .similar_tracks(&slug, &track, SIMILAR_LIMIT)
+                    .await;
+                (seed_idx, src_idx, result)
+            }));
+        }
+    }
+    if asked == 0 {
+        return ExpansionReport::default();
+    }
+
+    let mut report = ExpansionReport {
+        asked,
+        ..ExpansionReport::default()
+    };
+    let mut finished: Vec<ExpandAnswer> = Vec::new();
+    let mut index: HashMap<String, usize> = pool
+        .iter()
+        .enumerate()
+        .map(|(position, candidate)| (candidate.key.clone(), position))
+        .collect();
+    let mut soft_pending = Instant::now() < soft_deadline;
+
+    loop {
+        if tasks.is_empty() {
+            break;
+        }
+        let now = Instant::now();
+        if now >= hard_deadline {
+            break;
+        }
+        let deadline = if soft_pending {
+            soft_deadline
+        } else {
+            hard_deadline
+        };
+        if now >= deadline {
+            if soft_pending {
+                soft_pending = false;
+                merge_finished(
+                    &mut finished,
+                    &sources,
+                    seeds,
+                    session,
+                    weight,
+                    expanded,
+                    pool,
+                    &mut index,
+                    exclusions,
+                    &mut report,
+                );
+                finalize(pool);
+                index = pool
+                    .iter()
+                    .enumerate()
+                    .map(|(position, candidate)| (candidate.key.clone(), position))
+                    .collect();
+                if open_count(pool) >= target_open {
+                    break;
+                }
+                continue;
+            }
+            break;
+        }
+        tokio::select! {
+            joined = tasks.next() => {
+                match joined {
+                    Some(Ok(answer)) => finished.push(answer),
+                    Some(Err(error)) => {
+                        report.failed += 1;
+                        tracing::debug!(%error, %user, "a radio expansion task ended without an answer");
+                    }
+                    None => {}
+                }
+            }
+            () = tokio::time::sleep_until(deadline) => {
+                if soft_pending {
+                    soft_pending = false;
+                    merge_finished(
+                        &mut finished,
+                        &sources,
+                        seeds,
+                        session,
+                        weight,
+                        expanded,
+                        pool,
+                        &mut index,
+                        exclusions,
+                        &mut report,
+                    );
+                    finalize(pool);
+                    index = pool
+                        .iter()
+                        .enumerate()
+                        .map(|(position, candidate)| (candidate.key.clone(), position))
+                        .collect();
+                    if open_count(pool) >= target_open {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    if !finished.is_empty() {
+        merge_finished(
+            &mut finished,
+            &sources,
+            seeds,
+            session,
+            weight,
+            expanded,
+            pool,
+            &mut index,
+            exclusions,
+            &mut report,
+        );
+        finalize(pool);
+    }
+    report.pending = tasks.len();
+    report
+}
+
+/// Merges finished expansion answers in deterministic order.
+#[allow(clippy::too_many_arguments)]
+fn merge_finished(
+    finished: &mut Vec<ExpandAnswer>,
+    sources: &[String],
+    seeds: &[SeedSong],
+    session: Uuid,
+    weight: f32,
+    expanded: &mut Vec<String>,
+    pool: &mut Vec<Candidate>,
+    index: &mut HashMap<String, usize>,
+    exclusions: &Exclusions,
+    report: &mut ExpansionReport,
+) {
+    finished.sort_by_key(|(seed_idx, src_idx, _)| (*seed_idx, *src_idx));
+    for (seed_idx, src_idx, result) in finished.drain(..) {
+        let seed = &seeds[seed_idx];
+        let source = &sources[src_idx];
+        match result {
+            Ok(tracks) => {
+                expanded.push(expand_key(&seed.key, source));
+                if tracks.is_empty() {
+                    report.empty += 1;
+                } else {
+                    report.answered += 1;
+                    merge_suggestions(pool, index, &tracks, &seed.key, weight, session, exclusions);
+                }
+            }
+            Err(error) => {
+                report.failed += 1;
+                tracing::debug!(
+                    %error,
+                    seed = %seed.key,
+                    source = source.as_str(),
+                    "a discovery source failed to list similar tracks"
+                );
+            }
+        }
+    }
+}
+
+/// Builds the suggestion of one stored track for the fallback path.
+fn suggestion_from_seed_track(track: &SeedTrack) -> SuggestedTrack {
+    SuggestedTrack {
+        title: track.track.title.clone(),
+        artists: track.track.artists.clone(),
+        album: None,
+        duration_ms: None,
+        ids: track.track.ids.clone(),
+        score: None,
+    }
+}
+
+/// Reads one artist's row id by its display name.
+async fn artist_row_by_name(
+    conn: &mut SqliteConnection,
+    name: &str,
+) -> Result<Option<Uuid>, RadioError> {
+    let row: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT id FROM artists WHERE name = ? COLLATE NOCASE LIMIT 1")
+            .bind(name)
+            .fetch_optional(&mut *conn)
+            .await?;
+    row.map(|bytes| decode_blob(&bytes)).transpose()
+}
+
+/// Fills an empty pool from popular songs of similar artists.
+///
+/// This is the last resort when every seed was expanded by every source and no
+/// source named a similar song. Stored similar artists and their stored top
+/// tracks are read first, then the discovery source is asked. Each song scores
+/// `1 / (20 + artist rank + song rank)`, with the similar artist's normalized
+/// name as its origin.
+///
+/// # Parameters
+///
+/// - `source`: the discovery source.
+/// - `database`: the open database.
+/// - `session`: the session id, for deterministic jitter.
+/// - `artist_seed`: the seed artist, for an artist station.
+/// - `artist_id`: the seed artist's row id, for an artist station.
+/// - `seeds`: the station's seed songs.
+/// - `pool`: the empty pool to fill.
+/// - `exclusions`: the call's exclusions.
+///
+/// # Returns
+///
+/// `true` when at least one fallback candidate entered the pool.
 ///
 /// # Errors
 ///
-/// Returns [`RadioError::Database`] or [`RadioError::Library`] when a read
-/// fails.
-pub(crate) async fn build(
+/// Returns [`RadioError`] when a database read fails.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn last_resort(
     source: &dyn RadioSource,
     database: &Database,
-    user: Uuid,
     session: Uuid,
-    seed: &SeedData,
-    exclusions: &Exclusions,
-    now: i64,
-) -> Result<Vec<Candidate>, RadioError> {
-    let mut pool = Vec::new();
-    let mut index: HashMap<String, usize> = HashMap::new();
-
-    match seed.kind {
-        RadioSeedKind::Track => {
-            let Some(track) = seed.seed_track.as_ref() else {
-                return Err(RadioError::Corrupt(
-                    "track seed carries no seed track".to_owned(),
-                ));
-            };
-            merge_track_result(
-                user,
-                "similar-tracks",
-                source.similar_tracks(&track.track, 100).await,
-                &mut pool,
-                &mut index,
-                1.0,
-                exclusions,
-            );
-            if let Some(primary) = &track.primary {
-                let similar = artists_or_empty(
-                    user,
-                    "similar-artists",
-                    source.similar_artists(primary, 8).await,
-                );
-                for (rank, artist) in similar.iter().take(8).enumerate() {
-                    let artist_seed = ArtistSeed {
-                        name: artist.name.clone(),
-                        ids: artist.ids.clone(),
-                    };
-                    let weight = 0.6 * (1.0 - rank as f32 / 9.0);
-                    merge_track_result(
-                        user,
-                        "artist-top-tracks",
-                        source.artist_top_tracks(&artist_seed, 10).await,
-                        &mut pool,
-                        &mut index,
-                        weight,
-                        exclusions,
-                    );
-                }
-                merge_track_result(
-                    user,
-                    "artist-top-tracks",
-                    source.artist_top_tracks(primary, 10).await,
-                    &mut pool,
-                    &mut index,
-                    0.3,
-                    exclusions,
-                );
-            }
-        }
-        RadioSeedKind::Artist => {
-            let Some(artist) = seed.artist_seed.as_ref() else {
-                return Err(RadioError::Corrupt(
-                    "artist seed carries no artist seed".to_owned(),
-                ));
-            };
-            merge_track_result(
-                user,
-                "artist-top-tracks",
-                source.artist_top_tracks(artist, 20).await,
-                &mut pool,
-                &mut index,
-                0.8,
-                exclusions,
-            );
-            let similar = artists_or_empty(
-                user,
-                "similar-artists",
-                source.similar_artists(artist, 15).await,
-            );
-            for (rank, similar) in similar.iter().take(15).enumerate() {
-                let artist_seed = ArtistSeed {
-                    name: similar.name.clone(),
-                    ids: similar.ids.clone(),
-                };
-                let weight = 1.0 - rank as f32 / 16.0;
-                merge_track_result(
-                    user,
-                    "artist-top-tracks",
-                    source.artist_top_tracks(&artist_seed, 10).await,
-                    &mut pool,
-                    &mut index,
-                    weight,
-                    exclusions,
-                );
-            }
-        }
-        RadioSeedKind::Album | RadioSeedKind::Playlist | RadioSeedKind::Queue => {
-            for seed_track in vibe_seeds(&seed.vibe_tracks, VIBE_SEEDS as usize) {
-                merge_track_result(
-                    user,
-                    "similar-tracks",
-                    source.similar_tracks(&seed_track, 50).await,
-                    &mut pool,
-                    &mut index,
-                    1.0,
-                    exclusions,
-                );
-            }
-            let artists = top_collection_artists(&seed.vibe_tracks, 3);
-            for artist in artists {
-                let similar = artists_or_empty(
-                    user,
-                    "similar-artists",
-                    source.similar_artists(&artist, 5).await,
-                );
-                for similar in similar {
-                    let artist_seed = ArtistSeed {
-                        name: similar.name,
-                        ids: similar.ids,
-                    };
-                    merge_track_result(
-                        user,
-                        "artist-top-tracks",
-                        source.artist_top_tracks(&artist_seed, 5).await,
-                        &mut pool,
-                        &mut index,
-                        0.5,
-                        exclusions,
-                    );
-                }
-            }
-        }
-        RadioSeedKind::Genre => {
-            let Some(genre) = seed.genre.as_deref() else {
-                return Err(RadioError::Corrupt(
-                    "genre seed carries no genre".to_owned(),
-                ));
-            };
-            merge_track_result(
-                user,
-                "genre-top-tracks",
-                source.genre_top_tracks(genre, 100).await,
-                &mut pool,
-                &mut index,
-                1.0,
-                exclusions,
-            );
-            let top = artists_or_empty(
-                user,
-                "genre-top-artists",
-                source.genre_top_artists(genre, 15).await,
-            );
-            for (rank, artist) in top.iter().take(15).enumerate() {
-                let artist_seed = ArtistSeed {
-                    name: artist.name.clone(),
-                    ids: artist.ids.clone(),
-                };
-                let weight = 0.8 * (1.0 - rank as f32 / 16.0);
-                merge_track_result(
-                    user,
-                    "artist-top-tracks",
-                    source.artist_top_tracks(&artist_seed, 8).await,
-                    &mut pool,
-                    &mut index,
-                    weight,
-                    exclusions,
-                );
-            }
-            for artist in genre_listener_artists(database, user, genre, now).await? {
-                let similar = artists_or_empty(
-                    user,
-                    "similar-artists",
-                    source.similar_artists(&artist, 5).await,
-                );
-                for similar in similar {
-                    let artist_seed = ArtistSeed {
-                        name: similar.name,
-                        ids: similar.ids,
-                    };
-                    merge_track_result(
-                        user,
-                        "artist-top-tracks",
-                        source.artist_top_tracks(&artist_seed, 5).await,
-                        &mut pool,
-                        &mut index,
-                        0.4,
-                        exclusions,
-                    );
-                }
-            }
-        }
-    }
-
-    for candidate in &mut pool {
-        candidate.score *= jitter_factor(session, &candidate.key);
-    }
-    pool.retain(|candidate| {
-        !exclusions.keys.contains(&candidate.key)
-            && !candidate
-                .artist_keys
-                .iter()
-                .any(|name| exclusions.disliked_artist_names.contains(name))
-    });
-    pool.sort_by(|left, right| right.score.total_cmp(&left.score));
-    pool.truncate(POOL_MAX);
-    Ok(pool)
-}
-
-/// Merges one drift-expansion suggestion list into the pool.
-///
-/// # Parameters
-///
-/// - `pool`, `index`: the live pool and its key index.
-/// - `suggestions`: the drift list.
-/// - `session`: the session id for jitter.
-/// - `exclusions`: the call's exclusions.
-pub(crate) fn merge_drift(
+    artist_seed: Option<&ArtistSeed>,
+    artist_id: Option<Uuid>,
+    seeds: &[SeedSong],
     pool: &mut Vec<Candidate>,
-    index: &mut HashMap<String, usize>,
-    suggestions: Vec<SuggestedTrack>,
-    session: Uuid,
     exclusions: &Exclusions,
-) {
-    merge_suggestions(
-        pool,
-        index,
-        suggestions,
-        super::DRIFT_WEIGHT,
-        Some(session),
-        exclusions,
-    );
+) -> Result<bool, RadioError> {
+    let mut base: Vec<(Option<Uuid>, ArtistSeed)> = Vec::new();
+    if let Some(artist) = artist_seed {
+        base.push((artist_id, artist.clone()));
+    } else {
+        for song in seeds.iter().take(3) {
+            let Some(name) = song.track.artists.first() else {
+                continue;
+            };
+            let key = normalize(name);
+            if key.is_empty()
+                || base
+                    .iter()
+                    .any(|(_, artist)| normalize(&artist.name) == key)
+            {
+                continue;
+            }
+            base.push((
+                None,
+                ArtistSeed {
+                    name: name.clone(),
+                    ids: Vec::new(),
+                },
+            ));
+        }
+    }
+    if base.is_empty() {
+        return Ok(false);
+    }
+
+    let mut similar: Vec<(String, Option<Uuid>, ArtistSeed)> = Vec::new();
+    let mut seen_similar: HashSet<String> = HashSet::new();
+    let mut bases: Vec<(Option<Uuid>, ArtistSeed)> = Vec::new();
+    {
+        let mut conn = database.readers().acquire().await?;
+        for (row_id, artist) in base {
+            let row_id = match row_id {
+                Some(id) => Some(id),
+                None => artist_row_by_name(&mut conn, &artist.name).await?,
+            };
+            if let Some(id) = row_id {
+                let rows: Vec<(Vec<u8>, String)> = sqlx::query_as(
+                    "SELECT a.id, a.name FROM artist_similar s JOIN artists a ON a.id = s.similar_id \
+                     WHERE s.artist_id = ? ORDER BY s.position LIMIT ?",
+                )
+                .bind(id.as_bytes().as_slice())
+                .bind(FALLBACK_ARTISTS as i64)
+                .fetch_all(&mut *conn)
+                .await?;
+                for (bytes, name) in rows {
+                    let similar_id = decode_blob(&bytes)?;
+                    let key = normalize(&name);
+                    if key.is_empty() || !seen_similar.insert(key.clone()) {
+                        continue;
+                    }
+                    let ids = hearthsound_library::external_ids::ids_of(
+                        &mut conn,
+                        EntityKind::Artist,
+                        similar_id,
+                    )
+                    .await?;
+                    similar.push((key, Some(similar_id), ArtistSeed { name, ids }));
+                    if similar.len() >= FALLBACK_ARTISTS {
+                        break;
+                    }
+                }
+            }
+            bases.push((row_id, artist));
+        }
+    }
+    if similar.len() < FALLBACK_ARTISTS {
+        for (_, artist) in &bases {
+            if similar.len() >= FALLBACK_ARTISTS {
+                break;
+            }
+            match source.similar_artists(artist, 10).await {
+                Ok(found) => {
+                    for artist in found {
+                        let key = normalize(&artist.name);
+                        if key.is_empty() || !seen_similar.insert(key.clone()) {
+                            continue;
+                        }
+                        similar.push((
+                            key,
+                            None,
+                            ArtistSeed {
+                                name: artist.name,
+                                ids: artist.ids,
+                            },
+                        ));
+                        if similar.len() >= FALLBACK_ARTISTS {
+                            break;
+                        }
+                    }
+                }
+                Err(error) => tracing::debug!(
+                    %error,
+                    artist = %artist.name,
+                    "similar artists could not complete the radio fallback"
+                ),
+            }
+        }
+    }
+
+    let mut index: HashMap<String, usize> = pool
+        .iter()
+        .enumerate()
+        .map(|(position, candidate)| (candidate.key.clone(), position))
+        .collect();
+    for (artist_rank, (artist_key, row_id, artist)) in similar.iter().enumerate() {
+        let mut songs: Vec<SuggestedTrack> = Vec::new();
+        let mut song_keys: HashSet<String> = HashSet::new();
+        let row_id = match row_id {
+            Some(id) => Some(*id),
+            None => {
+                let mut conn = database.readers().acquire().await?;
+                artist_row_by_name(&mut conn, &artist.name).await?
+            }
+        };
+        if let Some(id) = row_id {
+            let mut conn = database.readers().acquire().await?;
+            let track_rows: Vec<Vec<u8>> = sqlx::query_scalar(
+                "SELECT track_id FROM artist_top_tracks WHERE artist_id = ? \
+                 ORDER BY position LIMIT ?",
+            )
+            .bind(id.as_bytes().as_slice())
+            .bind(FALLBACK_SONGS as i64)
+            .fetch_all(&mut *conn)
+            .await?;
+            for bytes in track_rows {
+                let track_id = decode_blob(&bytes)?;
+                if let Some(track) = load_seed_track(&mut conn, track_id).await? {
+                    let suggestion = suggestion_from_seed_track(&track);
+                    let key = candidate_key(&suggestion.artists, &suggestion.title);
+                    if song_keys.insert(key) {
+                        songs.push(suggestion);
+                    }
+                    if songs.len() >= FALLBACK_SONGS {
+                        break;
+                    }
+                }
+            }
+        }
+        if songs.len() < FALLBACK_SONGS {
+            let remaining = (FALLBACK_SONGS - songs.len()) as u32;
+            match source.artist_top_tracks(artist, remaining).await {
+                Ok(found) => {
+                    for suggestion in found {
+                        let key = candidate_key(&suggestion.artists, &suggestion.title);
+                        if song_keys.insert(key) {
+                            songs.push(suggestion);
+                        }
+                        if songs.len() >= FALLBACK_SONGS {
+                            break;
+                        }
+                    }
+                }
+                Err(error) => tracing::debug!(
+                    %error,
+                    artist = %artist.name,
+                    "artist top tracks could not complete the radio fallback"
+                ),
+            }
+        }
+        for (song_rank, suggestion) in songs.iter().enumerate() {
+            let contribution = 1.0 / (RANK_OFFSET + (artist_rank + song_rank) as f32);
+            merge_one(
+                pool,
+                &mut index,
+                suggestion,
+                artist_key,
+                contribution,
+                session,
+                exclusions,
+            );
+        }
+    }
+    finalize(pool);
+    Ok(!pool.is_empty())
 }
 
-/// The fixed inputs of one drift expansion.
-#[derive(Clone, Copy)]
-pub(crate) struct DriftContext<'a> {
-    /// The open database.
-    pub database: &'a Database,
-    /// The discovery source for the expansion calls.
-    pub source: &'a dyn RadioSource,
-    /// The listener, for log fields.
-    pub user: Uuid,
-    /// The session id for jitter.
-    pub session: Uuid,
-    /// The session's served rows, oldest first.
-    pub served: &'a [ServedRow],
-    /// The call's exclusions.
-    pub exclusions: &'a Exclusions,
-}
-
-/// Loads the drift track seeds from the last served tracks not yet expanded.
+/// Reads the drift seeds from the last served tracks not yet expanded.
 ///
 /// # Parameters
 ///
-/// - `context`: the database, source, listener, session, served rows and
-///   exclusions the expansion works from.
-/// - `expanded`: the deduplication keys already used as drift seeds.
-/// - `pool`, `index`: the pool to merge into.
+/// - `database`: the open database.
+/// - `served`: the session's served rows, oldest first.
+/// - `expanded`: the answered seed-source markers.
+/// - `sources`: the discovery source slugs.
 ///
 /// # Returns
 ///
-/// The expanded keys added to `expanded`.
+/// Up to [`crate::radio::DRIFT_SEEDS`] drift seed songs.
 ///
 /// # Errors
 ///
 /// Returns [`RadioError`] when a read fails.
-pub(crate) async fn expand_drift(
-    context: &DriftContext<'_>,
-    expanded: &mut Vec<String>,
-    pool: &mut Vec<Candidate>,
-    index: &mut HashMap<String, usize>,
-) -> Result<(), RadioError> {
-    let DriftContext {
-        database,
-        source,
-        user,
-        session,
-        served,
-        exclusions,
-    } = *context;
-    let already: HashSet<String> = expanded.iter().cloned().collect();
-    let seeds: Vec<(Uuid, String)> = served
-        .iter()
-        .rev()
-        .filter(|row| !already.contains(&row.dedupe_key))
-        .take(DRIFT_SEEDS as usize)
-        .map(|row| (row.track_id, row.dedupe_key.clone()))
-        .collect();
-    for (track_id, key) in seeds {
-        expanded.push(key);
-        let seed_track = {
-            let mut connection = database.readers().acquire().await?;
-            super::seed::load_seed_track(&mut connection, track_id).await?
-        };
-        let Some(seed_track) = seed_track else {
+pub(crate) async fn drift_seeds(
+    database: &Database,
+    served: &[ServedRow],
+    expanded: &[String],
+    sources: &[String],
+) -> Result<Vec<SeedSong>, RadioError> {
+    let mut seeds = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for row in served.iter().rev() {
+        if seeds.len() >= crate::radio::DRIFT_SEEDS as usize {
+            break;
+        }
+        if !seen.insert(row.dedupe_key.clone()) {
             continue;
-        };
-        match source.similar_tracks(&seed_track.track, DRIFT_LIMIT).await {
-            Ok(tracks) => merge_drift(pool, index, tracks, session, exclusions),
-            Err(error) => {
-                tracing::debug!(
-                    %error,
-                    %user,
-                    query = "drift-similar-tracks",
-                    "a discovery query failed while expanding a radio station"
-                );
-            }
+        }
+        if sources
+            .iter()
+            .all(|source| seeds_expanded(expanded, &row.dedupe_key, source))
+        {
+            continue;
+        }
+        let mut connection = database.readers().acquire().await?;
+        if let Some(track) = load_seed_track(&mut connection, row.track_id).await? {
+            seeds.push(SeedSong {
+                key: track.dedupe_key,
+                track: track.track,
+            });
         }
     }
-    Ok(())
+    Ok(seeds)
 }

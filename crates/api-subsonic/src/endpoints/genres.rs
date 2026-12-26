@@ -41,6 +41,9 @@ const MAX_SIMILAR_SONGS: i64 = 500;
 /// The default artist spacing when the setting cannot be read.
 const FALLBACK_ARTIST_SPACING: i64 = 4;
 
+/// The default recent-days window when the setting cannot be read.
+const FALLBACK_RECENT_DAYS: i64 = 30;
+
 /// Answers `getGenres`: the genres of the tracks in scope with their counts.
 ///
 /// The list is what a client offers to filter by, and the counts are what the
@@ -338,7 +341,9 @@ async fn similar_songs(call: &Call, member: &'static str) -> Encoded {
         .await
     {
         Ok(ids) => ids,
-        Err(RadioError::Empty) => return empty_similar_songs(call, member).await,
+        Err(RadioError::Empty) | Err(RadioError::Unavailable) => {
+            return empty_similar_songs(call, member).await;
+        }
         Err(RadioError::NotFound) => {
             return call.encode(Response::failed(SubsonicError::not_found()));
         }
@@ -392,6 +397,14 @@ async fn similar_options(call: &Call) -> RadioOptions {
     };
     RadioOptions {
         artist_spacing: u32::try_from(spacing).unwrap_or(4).clamp(1, 10),
+        recent_days: u32::try_from(
+            call.state()
+                .settings_snapshot()
+                .get(keys::RADIO_RECENT_DAYS)
+                .unwrap_or(FALLBACK_RECENT_DAYS),
+        )
+        .unwrap_or(30)
+        .clamp(1, 365),
     }
 }
 

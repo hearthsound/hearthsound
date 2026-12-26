@@ -9,22 +9,44 @@
 //! Nothing in this module calls a provider on the viewer's path when a stored
 //! answer exists. The background sync fills the cache; a page reads it.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use hearthsound_core::providers::{
-    ArtistSeed, GeneratedPlaylist, SuggestedArtist, SuggestedTrack, TrackSeed, UserContext,
+    ArtistSeed, CatalogProvider, CatalogQuery, CatalogTrack, GeneratedPlaylist, ISRC,
+    SuggestedArtist, SuggestedTrack, TrackSeed, UserContext,
 };
-use hearthsound_core::{EntityId, EntityKind, IdPrefix, Layer};
+use hearthsound_core::{EntityId, EntityKind, IdPrefix, Layer, ProviderError};
 use hearthsound_db::Database;
 use hearthsound_plugin_host::ProviderRegistry;
 use serde::{Deserialize, Serialize};
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::error::CatalogError;
+use crate::normalize::{normalize, same_song, song_title};
 use crate::resolve::EntityResolver;
 
 /// How long a discovery answer is reused.
 pub const ANSWER_TTL_MS: i64 = 3_600_000;
+
+/// How long a non-empty similar-tracks answer is reused.
+///
+/// Similar songs change much less often than a listener's generated playlists,
+/// so a non-empty answer is kept for a week. An empty answer stays on
+/// [`ANSWER_TTL_MS`].
+pub const SIMILAR_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
+/// How long one catalog instance has to resolve a suggested track.
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a running resolution is given before the next catalog instance is
+/// also asked.
+const RESOLVE_HEDGE: Duration = Duration::from_millis(1200);
 
 /// Where a listener's configuration for one instance comes from.
 #[async_trait::async_trait]
@@ -121,6 +143,7 @@ pub struct DiscoveryService {
     database: Arc<Database>,
     users: Arc<dyn UserContextSource>,
     resolver: EntityResolver,
+    inflight: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
 }
 
 impl DiscoveryService {
@@ -143,7 +166,35 @@ impl DiscoveryService {
             database,
             users,
             resolver,
+            inflight: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Returns the lock serialising one cached discovery request.
+    ///
+    /// Dead weak entries are pruned on every call, so the map stays bounded by
+    /// the requests currently in flight.
+    ///
+    /// # Parameters
+    ///
+    /// - `key`: the cache key of the request.
+    ///
+    /// # Returns
+    ///
+    /// The mutex the caller holds while it reads the cache and asks the
+    /// provider.
+    fn cache_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self
+            .inflight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        locks.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = locks.get(key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        locks.insert(key.to_owned(), Arc::downgrade(&lock));
+        lock
     }
 
     /// Suggests artists similar to one artist.
@@ -165,7 +216,7 @@ impl DiscoveryService {
         seed: &ArtistSeed,
         limit: u32,
     ) -> Result<Vec<SuggestedArtist>, CatalogError> {
-        let arguments = format!("{}|{}", seed.name, limit);
+        let arguments = format!("{}|{}", normalize(&seed.name), limit);
         for instance in self.registry.layers(Layer::Discovery) {
             let Some(provider) = instance.discovery() else {
                 continue;
@@ -179,8 +230,13 @@ impl DiscoveryService {
             }
             match provider.similar_artists(None, seed, limit).await {
                 Ok(artists) => {
-                    self.store(instance.id(), &key, &StoredAnswer::Artists(artists.clone()))
-                        .await?;
+                    self.store(
+                        instance.id(),
+                        &key,
+                        &StoredAnswer::Artists(artists.clone()),
+                        ANSWER_TTL_MS,
+                    )
+                    .await?;
                     if !artists.is_empty() {
                         return Ok(artists);
                     }
@@ -197,51 +253,92 @@ impl DiscoveryService {
         Ok(Vec::new())
     }
 
-    /// Suggests tracks similar to one track.
+    /// Lists the discovery instance slugs that can suggest similar tracks.
+    ///
+    /// # Returns
+    ///
+    /// The slug of every instance in the discovery layer that has a discovery
+    /// provider, in layer order.
+    pub fn similar_track_sources(&self) -> Vec<String> {
+        self.registry
+            .layers(Layer::Discovery)
+            .into_iter()
+            .filter(|instance| instance.discovery().is_some())
+            .map(|instance| instance.slug().to_string())
+            .collect()
+    }
+
+    /// Suggests tracks similar to one track, asking one discovery source.
+    ///
+    /// The answer is cached per source, first artist and stripped title, so
+    /// two songs that share a title but have different artists never share an
+    /// answer. A non-empty answer is kept for [`SIMILAR_TTL_MS`], an empty one
+    /// for [`ANSWER_TTL_MS`]. Concurrent requests for the same key are
+    /// serialised, so the provider is asked once.
     ///
     /// # Parameters
     ///
+    /// - `source`: the slug of the discovery instance to ask.
     /// - `seed`: the track to find similar tracks for.
     /// - `limit`: the most suggestions.
     ///
+    /// # Returns
+    ///
+    /// The source's suggestions in its own order, or an empty list when the
+    /// slug names no discovery provider or the source has nothing to suggest.
+    ///
     /// # Errors
     ///
-    /// Returns [`CatalogError`] when a stored answer cannot be read.
+    /// Returns [`CatalogError`] when a stored answer cannot be read, or the
+    /// source's provider failure ([`CatalogError::from_provider`]).
     pub async fn similar_tracks(
         &self,
+        source: &str,
         seed: &TrackSeed,
         limit: u32,
     ) -> Result<Vec<SuggestedTrack>, CatalogError> {
-        let arguments = format!("{}|{}", seed.title, limit);
-        for instance in self.registry.layers(Layer::Discovery) {
-            let Some(provider) = instance.discovery() else {
-                continue;
-            };
-            let key = format!("similar-tracks|{}|{arguments}", instance.slug());
-            if let Some(StoredAnswer::Tracks(cached)) = self.answer(instance.id(), &key).await? {
-                if !cached.is_empty() {
-                    return Ok(cached);
-                }
-                continue;
-            }
-            match provider.similar_tracks(None, seed, limit).await {
-                Ok(tracks) => {
-                    self.store(instance.id(), &key, &StoredAnswer::Tracks(tracks.clone()))
-                        .await?;
-                    if !tracks.is_empty() {
-                        return Ok(tracks);
-                    }
-                }
-                Err(error) => {
-                    tracing::debug!(
-                        %error,
-                        instance = instance.slug().as_str(),
-                        "a discovery instance could not answer a similar-tracks query"
-                    );
-                }
-            }
+        let Some(instance) = self
+            .registry
+            .layers(Layer::Discovery)
+            .into_iter()
+            .find(|instance| instance.slug().as_str() == source)
+        else {
+            return Ok(Vec::new());
+        };
+        let Some(provider) = instance.discovery() else {
+            return Ok(Vec::new());
+        };
+        let artist = seed
+            .artists
+            .first()
+            .map_or_else(String::new, |name| normalize(name));
+        let key = format!(
+            "similar-tracks|{}|{artist}|{}|{limit}",
+            instance.slug(),
+            song_title(&seed.title)
+        );
+        let lock = self.cache_lock(&key);
+        let _guard = lock.lock().await;
+        if let Some(StoredAnswer::Tracks(cached)) = self.answer(instance.id(), &key).await? {
+            return Ok(cached);
         }
-        Ok(Vec::new())
+        let tracks = provider
+            .similar_tracks(None, seed, limit)
+            .await
+            .map_err(|error| CatalogError::from_provider(instance.slug().as_str(), error))?;
+        let ttl = if tracks.is_empty() {
+            ANSWER_TTL_MS
+        } else {
+            SIMILAR_TTL_MS
+        };
+        self.store(
+            instance.id(),
+            &key,
+            &StoredAnswer::Tracks(tracks.clone()),
+            ttl,
+        )
+        .await?;
+        Ok(tracks)
     }
 
     /// Lists the tracks most popular for a genre or tag.
@@ -277,8 +374,13 @@ impl DiscoveryService {
             }
             match provider.genre_top_tracks(None, &genre, limit).await {
                 Ok(tracks) => {
-                    self.store(instance.id(), &key, &StoredAnswer::Tracks(tracks.clone()))
-                        .await?;
+                    self.store(
+                        instance.id(),
+                        &key,
+                        &StoredAnswer::Tracks(tracks.clone()),
+                        ANSWER_TTL_MS,
+                    )
+                    .await?;
                     if !tracks.is_empty() {
                         return Ok(tracks);
                     }
@@ -328,8 +430,13 @@ impl DiscoveryService {
             }
             match provider.genre_top_artists(None, &genre, limit).await {
                 Ok(artists) => {
-                    self.store(instance.id(), &key, &StoredAnswer::Artists(artists.clone()))
-                        .await?;
+                    self.store(
+                        instance.id(),
+                        &key,
+                        &StoredAnswer::Artists(artists.clone()),
+                        ANSWER_TTL_MS,
+                    )
+                    .await?;
                     if !artists.is_empty() {
                         return Ok(artists);
                     }
@@ -449,9 +556,13 @@ impl DiscoveryService {
     /// Resolves one suggested track into a stored row.
     ///
     /// A suggestion that carries an identifier resolves by it on a reader
-    /// connection; one that carries none is searched for on the catalog layer
-    /// with its title and artist, with no connection held across the network
-    /// call, and the writer is acquired only to store the matched row.
+    /// connection. Otherwise the local library is checked by title and artist,
+    /// and then every catalog instance is asked - with hedged lookups so the
+    /// next instance is also asked when the first is slow or fails - with an
+    /// ISRC lookup first when the suggestion carries one and a title search
+    /// otherwise. A hit is accepted only when its title and artist match the
+    /// suggestion. The writer is acquired only to store the matched row, so no
+    /// connection is held across a network call.
     ///
     /// # Parameters
     ///
@@ -459,12 +570,14 @@ impl DiscoveryService {
     ///
     /// # Returns
     ///
-    /// The track id, or `None` when nothing named it.
+    /// The track id, or `None` when at least one instance answered without a
+    /// match and none matched.
     ///
     /// # Errors
     ///
-    /// Returns [`CatalogError`] when a database read or write fails or a
-    /// catalog search fails.
+    /// Returns [`CatalogError`] when a database read or write fails, or when
+    /// every catalog instance failed and none answered without a match. The
+    /// error is the last instance's failure.
     pub async fn resolve_track(
         &self,
         suggestion: &SuggestedTrack,
@@ -491,35 +604,156 @@ impl DiscoveryService {
             return Ok(Some(EntityId::from_uuid(IdPrefix::Track, owner)));
         }
 
+        {
+            let mut connection = self.database.readers().acquire().await?;
+            let rows: Vec<(Vec<u8>, String)> = sqlx::query_as(
+                "SELECT id, title FROM tracks WHERE title = ? COLLATE NOCASE LIMIT 50",
+            )
+            .bind(&suggestion.title)
+            .fetch_all(&mut *connection)
+            .await?;
+            for (id_bytes, title) in rows {
+                let credits: Vec<(String,)> = sqlx::query_as(
+                    "SELECT ar.name FROM track_artists ta JOIN artists ar ON ar.id = ta.artist_id \
+                     WHERE ta.track_id = ? ORDER BY ta.position",
+                )
+                .bind(&id_bytes)
+                .fetch_all(&mut *connection)
+                .await?;
+                let artists: Vec<String> = credits.into_iter().map(|(name,)| name).collect();
+                if same_song(&suggestion.title, &suggestion.artists, &title, &artists) {
+                    let track_id =
+                        Uuid::from_slice(&id_bytes).map_err(|_| CatalogError::CorruptId)?;
+                    return Ok(Some(EntityId::from_uuid(IdPrefix::Track, track_id)));
+                }
+            }
+        }
+
         let text = match suggestion.artists.first() {
             Some(artist) => format!("{artist} {}", suggestion.title),
             None => suggestion.title.clone(),
         };
-        for instance in self.registry.layers(Layer::Catalog) {
-            let Some(provider) = instance.catalog() else {
-                continue;
-            };
-            let query = hearthsound_core::providers::CatalogQuery {
-                text: text.clone(),
-                kinds: vec![EntityKind::Track],
-                limit: 5,
-                offset: 0,
-            };
-            let results = provider
-                .search(&query)
-                .await
-                .map_err(|error| CatalogError::from_provider(instance.slug().as_str(), error))?;
-            let Some(hit) = results.tracks.first() else {
-                continue;
-            };
-            let mut connection = self.database.writer().acquire().await?;
-            let row_id = self
-                .resolver
-                .track(&mut connection, instance.id(), instance.slug(), hit)
-                .await?;
-            return Ok(Some(EntityId::from_uuid(IdPrefix::Track, row_id)));
+        let instances: Vec<CatalogInstance> = self
+            .registry
+            .layers(Layer::Catalog)
+            .into_iter()
+            .filter_map(|instance| {
+                instance.catalog().map(|provider| CatalogInstance {
+                    id: instance.id(),
+                    slug: instance.slug().clone(),
+                    provider: Arc::clone(provider),
+                })
+            })
+            .collect();
+        if instances.is_empty() {
+            return Ok(None);
         }
-        Ok(None)
+
+        let mut running: FuturesUnordered<LookupFuture> = FuturesUnordered::new();
+        let mut next = 1usize;
+        let mut hedge_deadline = Some(Instant::now() + RESOLVE_HEDGE);
+        running.push(Box::pin(lookup_instance(
+            0,
+            instances[0].clone(),
+            suggestion.clone(),
+            text.clone(),
+        )));
+
+        let mut answered_without_match = false;
+        let mut last_error: Option<CatalogError> = None;
+
+        let answer = loop {
+            if running.is_empty() && next >= instances.len() {
+                break None;
+            }
+            let hedge = async {
+                match hedge_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            tokio::select! {
+                completed = running.next(), if !running.is_empty() => {
+                    let Some((index, result)) = completed else {
+                        break None;
+                    };
+                    match result {
+                        Ok(Some(hit)) => {
+                            break Some((hit, instances[index].id, instances[index].slug.clone()));
+                        }
+                        Ok(None) => {
+                            answered_without_match = true;
+                            if next < instances.len() {
+                                let started = next;
+                                next += 1;
+                                running.push(Box::pin(lookup_instance(
+                                    started,
+                                    instances[started].clone(),
+                                    suggestion.clone(),
+                                    text.clone(),
+                                )));
+                                hedge_deadline = Some(Instant::now() + RESOLVE_HEDGE);
+                            } else if running.is_empty() {
+                                break None;
+                            }
+                        }
+                        Err(error) => {
+                            last_error = Some(error);
+                            if next < instances.len() {
+                                let started = next;
+                                next += 1;
+                                running.push(Box::pin(lookup_instance(
+                                    started,
+                                    instances[started].clone(),
+                                    suggestion.clone(),
+                                    text.clone(),
+                                )));
+                                hedge_deadline = Some(Instant::now() + RESOLVE_HEDGE);
+                            } else if running.is_empty() {
+                                break None;
+                            }
+                        }
+                    }
+                }
+                () = hedge, if hedge_deadline.is_some() => {
+                    if next < instances.len() {
+                        let started = next;
+                        next += 1;
+                        running.push(Box::pin(lookup_instance(
+                            started,
+                            instances[started].clone(),
+                            suggestion.clone(),
+                            text.clone(),
+                        )));
+                        hedge_deadline = Some(Instant::now() + RESOLVE_HEDGE);
+                    } else {
+                        hedge_deadline = None;
+                    }
+                }
+            }
+        };
+
+        let Some((hit, instance_id, slug)) = answer else {
+            if answered_without_match {
+                return Ok(None);
+            }
+            return match last_error {
+                Some(error) => Err(error),
+                None => Err(CatalogError::Unavailable {
+                    instance: instances
+                        .last()
+                        .map(|instance| instance.slug.to_string())
+                        .unwrap_or_default(),
+                }),
+            };
+        };
+
+        let mut connection = self.database.writer().acquire().await?;
+        let row_id = self
+            .resolver
+            .track(&mut connection, instance_id, &slug, &hit)
+            .await?;
+        Ok(Some(EntityId::from_uuid(IdPrefix::Track, row_id)))
     }
 
     /// Suggests albums for a listener, resolved into rows.
@@ -617,8 +851,13 @@ impl DiscoveryService {
                         }
                     }
                     drop(connection);
-                    self.store(instance.id(), &key, &StoredAnswer::Ids(resolved.clone()))
-                        .await?;
+                    self.store(
+                        instance.id(),
+                        &key,
+                        &StoredAnswer::Ids(resolved.clone()),
+                        ANSWER_TTL_MS,
+                    )
+                    .await?;
                     resolved
                 }
             };
@@ -655,7 +894,7 @@ impl DiscoveryService {
             let key = format!(
                 "artist-top-tracks|{}|{}|{limit}",
                 instance.slug(),
-                seed.name
+                normalize(&seed.name)
             );
             if let Some(StoredAnswer::Tracks(cached)) = self.answer(instance.id(), &key).await? {
                 if !cached.is_empty() {
@@ -665,8 +904,13 @@ impl DiscoveryService {
             }
             match provider.artist_top_tracks(None, seed, limit).await {
                 Ok(tracks) => {
-                    self.store(instance.id(), &key, &StoredAnswer::Tracks(tracks.clone()))
-                        .await?;
+                    self.store(
+                        instance.id(),
+                        &key,
+                        &StoredAnswer::Tracks(tracks.clone()),
+                        ANSWER_TTL_MS,
+                    )
+                    .await?;
                     if !tracks.is_empty() {
                         return Ok(tracks);
                     }
@@ -689,7 +933,7 @@ impl DiscoveryService {
         instance: Uuid,
         key: &str,
     ) -> Result<Option<StoredAnswer>, CatalogError> {
-        let mut connection = self.database.writer().acquire().await?;
+        let mut connection = self.database.readers().acquire().await?;
         let row: Option<(String, i64)> = sqlx::query_as(
             "SELECT entity_refs, expires_at FROM answer_cache \
              WHERE instance_id = ? AND request_key = ?",
@@ -710,11 +954,19 @@ impl DiscoveryService {
     }
 
     /// Stores an answer.
+    ///
+    /// # Parameters
+    ///
+    /// - `instance`: the instance the answer came from.
+    /// - `key`: the cache key.
+    /// - `answer`: the answer to store.
+    /// - `ttl_ms`: how long the answer stays valid, in milliseconds.
     async fn store(
         &self,
         instance: Uuid,
         key: &str,
         answer: &StoredAnswer,
+        ttl_ms: i64,
     ) -> Result<(), CatalogError> {
         let refs = serde_json::to_string(answer)?;
         let now = unix_millis();
@@ -730,11 +982,135 @@ impl DiscoveryService {
         .bind(key)
         .bind(refs)
         .bind(now)
-        .bind(now + ANSWER_TTL_MS)
+        .bind(now + ttl_ms)
         .execute(&mut *connection)
         .await;
         Ok(())
     }
+}
+
+/// One catalog instance a suggested track can be resolved through.
+#[derive(Clone)]
+struct CatalogInstance {
+    /// The instance's id.
+    id: Uuid,
+    /// The instance's slug.
+    slug: hearthsound_core::Slug,
+    /// The catalog provider the instance serves.
+    provider: Arc<dyn CatalogProvider>,
+}
+
+/// The future one catalog instance's lookup produces.
+type LookupFuture =
+    Pin<Box<dyn Future<Output = (usize, Result<Option<CatalogTrack>, CatalogError>)> + Send>>;
+
+/// Looks one suggested track up on one catalog instance.
+///
+/// An ISRC lookup is tried first when the suggestion carries one, then a title
+/// search. Both accept only a hit matching the suggestion, and the whole
+/// lookup is bounded by [`RESOLVE_TIMEOUT`].
+///
+/// # Parameters
+///
+/// - `index`: the instance's position in the catalog layer.
+/// - `instance`: the instance to ask.
+/// - `suggestion`: the suggestion to resolve.
+/// - `text`: the search text.
+///
+/// # Returns
+///
+/// The instance's position and its answer: the matching track, `None` when the
+/// instance answered without a match, or the failure.
+async fn lookup_instance(
+    index: usize,
+    instance: CatalogInstance,
+    suggestion: SuggestedTrack,
+    text: String,
+) -> (usize, Result<Option<CatalogTrack>, CatalogError>) {
+    let slug = instance.slug;
+    let lookup = async move {
+        if let Some(isrc) = suggestion
+            .ids
+            .iter()
+            .find(|id| id.namespace == ISRC)
+            .map(|id| id.value.as_str())
+        {
+            match instance.provider.lookup_isrc(isrc).await {
+                Ok(hits) => {
+                    if let Some(hit) = best_hit(&suggestion, &hits) {
+                        return Ok(Some(hit));
+                    }
+                }
+                Err(ProviderError::NotFound) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let query = CatalogQuery {
+            text,
+            kinds: vec![EntityKind::Track],
+            limit: 10,
+            offset: 0,
+        };
+        match instance.provider.search(&query).await {
+            Ok(results) => Ok(best_hit(&suggestion, &results.tracks)),
+            Err(ProviderError::NotFound) => Ok(None),
+            Err(error) => Err(error),
+        }
+    };
+    match tokio::time::timeout(RESOLVE_TIMEOUT, lookup).await {
+        Ok(Ok(hit)) => (index, Ok(hit)),
+        Ok(Err(error)) => (
+            index,
+            Err(CatalogError::from_provider(slug.as_str(), error)),
+        ),
+        Err(_) => (
+            index,
+            Err(CatalogError::from_provider(
+                slug.as_str(),
+                ProviderError::Unavailable,
+            )),
+        ),
+    }
+}
+
+/// Picks the hit that names the suggested song.
+///
+/// Among matching hits, the one whose duration is closest to the suggestion's
+/// wins when both durations are known; otherwise the first match is returned.
+///
+/// # Parameters
+///
+/// - `suggestion`: the suggestion to match.
+/// - `hits`: the provider's hits.
+///
+/// # Returns
+///
+/// The matching hit, or `None` when none has the suggestion's title and
+/// artist.
+fn best_hit(suggestion: &SuggestedTrack, hits: &[CatalogTrack]) -> Option<CatalogTrack> {
+    let mut matches = hits.iter().filter(|hit| {
+        let artists: Vec<String> = hit
+            .artists
+            .iter()
+            .map(|credit| credit.name.clone())
+            .collect();
+        same_song(&suggestion.title, &suggestion.artists, &hit.title, &artists)
+    });
+    let mut best = matches.next()?;
+    let mut best_diff = match (suggestion.duration_ms, best.duration_ms) {
+        (Some(wanted), Some(actual)) => Some(wanted.abs_diff(actual)),
+        _ => None,
+    };
+    for hit in matches {
+        if let (Some(wanted), Some(actual)) = (suggestion.duration_ms, hit.duration_ms) {
+            let diff = wanted.abs_diff(actual);
+            if best_diff.is_none_or(|current| diff < current) {
+                best = hit;
+                best_diff = Some(diff);
+            }
+        }
+    }
+    Some(best.clone())
 }
 
 /// Returns the current time in unix milliseconds.

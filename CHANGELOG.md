@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.1] - 2026-12-26
+
+Radio stations now play songs similar to the songs they start from, and no longer say "No similar music" when a music catalog is busy.
+
+### Added
+
+- Every radio station is seeded from songs: each discovery source is asked for songs similar to those songs, songs several sources agree on rank first, and genre and playlist stations rotate through the songs they were built from.
+- A new `radio-unavailable` (503) response when the music sources fail to answer, so a client can retry instead of treating the station as empty.
+
+### Changed
+
+- Resolving a suggested song asks the next music catalog when the first is slow, busy or misses, and accepts only a hit whose title and artist match.
+- The bundled Deezer (0.6.0) and ListenBrainz (0.5.0) plugins are updated: Deezer adds song-mix similarity and ListenBrainz resolves canonical recordings; the new YouTube Music discovery plugin (0.1.0) is in the official index. Deezer's update needs administrator approval because it adds a host.
+- The Last.fm plugin 0.3.1 sends cleaned, autocorrected titles to its similar-track lookup.
+
+Compare: <https://github.com/hearthsound/hearthsound/compare/v0.7.0...v0.7.1>
+
 ## [0.7.0] - 2026-12-25
 
 Radio and autoplay keep music playing from any song, artist, album, playlist, genre or queue.
