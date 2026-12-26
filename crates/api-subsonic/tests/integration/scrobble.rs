@@ -4,7 +4,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use hearthsound_activity::AudioDelivered;
+use hearthsound_activity::{AudioDelivered, RecentItem};
 use hearthsound_core::EntityId;
 
 use crate::common::seed::{Seeded, library};
@@ -230,5 +230,66 @@ async fn an_unresolvable_id_writes_no_play_for_the_earlier_ids() {
     assert_eq!(
         plays, 1,
         "the resolvable id is recorded and the unknown one is dropped"
+    );
+}
+
+#[tokio::test]
+async fn a_scrobble_without_the_flag_records_the_album_recently() {
+    let (fixture, seeded) = fixture().await;
+    let app = fixture.app();
+    let track = seeded.alpha_tracks[0];
+
+    let probe = get(
+        &app,
+        &format!(
+            "/rest/scrobble?id={track}&apiKey={}&f=json",
+            fixture.api_key
+        ),
+    )
+    .await;
+    assert_ok(&probe);
+
+    let items = fixture
+        .state
+        .activity()
+        .recent()
+        .list(fixture.user_id.uuid(), 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        items
+            .iter()
+            .map(|(item, _)| item.clone())
+            .collect::<Vec<_>>(),
+        vec![RecentItem::Album(seeded.alpha.uuid())]
+    );
+}
+
+#[tokio::test]
+async fn a_scrobble_with_the_vendor_flag_records_no_recent_album() {
+    let (fixture, seeded) = fixture().await;
+    let app = fixture.app();
+    let track = seeded.alpha_tracks[0];
+
+    let probe = get(
+        &app,
+        &format!(
+            "/rest/scrobble?id={track}&apiKey={}&hearthsound=1&f=json",
+            fixture.api_key
+        ),
+    )
+    .await;
+    assert_ok(&probe);
+
+    let items = fixture
+        .state
+        .activity()
+        .recent()
+        .list(fixture.user_id.uuid(), 10)
+        .await
+        .unwrap();
+    assert!(
+        items.is_empty(),
+        "the web client records its own picks, so a flagged scrobble adds nothing: {items:?}"
     );
 }

@@ -999,6 +999,30 @@ impl Playlists {
         Ok(Some(playlist))
     }
 
+    /// Lists the distinct cover ids of a playlist, in playlist order.
+    ///
+    /// A cover is the album of a track, or the track itself when it has no
+    /// album. A playlist that names the same album several times gives that
+    /// album one cover, at the position of its first entry.
+    ///
+    /// # Parameters
+    ///
+    /// - `id`: the playlist's client id.
+    /// - `limit`: the most cover ids to return.
+    ///
+    /// # Returns
+    ///
+    /// Up to `limit` cover ids, each an album id or a track id.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ActivityError::Database`] when the read fails and
+    /// [`ActivityError::CorruptId`] when a stored id is not a UUID.
+    pub async fn covers(&self, id: EntityId, limit: u32) -> Result<Vec<EntityId>, ActivityError> {
+        let mut conn = self.readers.acquire().await?;
+        covers_on(&mut conn, id, limit).await
+    }
+
     /// Lists the playlists a viewer may see.
     ///
     /// # Parameters
@@ -1043,6 +1067,64 @@ impl Playlists {
         }
         Ok(playlists)
     }
+}
+
+/// One playlist cover row: the cover id and whether it is an album.
+struct CoverRow {
+    /// The album id, or the track id when the track has no album.
+    cover: Vec<u8>,
+    /// Whether the cover is an album id.
+    is_album: bool,
+}
+
+/// Lists the distinct cover ids of a playlist on a caller's connection.
+///
+/// This is the query behind [`Playlists::covers`], for a caller that already
+/// holds a reader connection.
+///
+/// # Parameters
+///
+/// - `conn`: the reader connection to query on.
+/// - `id`: the playlist's client id.
+/// - `limit`: the most cover ids to return.
+///
+/// # Returns
+///
+/// Up to `limit` cover ids, each an album id or a track id, in playlist order.
+///
+/// # Errors
+///
+/// Returns [`ActivityError::Database`] when the read fails and
+/// [`ActivityError::CorruptId`] when a stored id is not a UUID.
+pub(crate) async fn covers_on(
+    conn: &mut SqliteConnection,
+    id: EntityId,
+    limit: u32,
+) -> Result<Vec<EntityId>, ActivityError> {
+    let rows = sqlx::query_as!(
+        CoverRow,
+        "SELECT COALESCE(t.album_id, pt.track_id) AS \"cover!: Vec<u8>\", \
+                (t.album_id IS NOT NULL) AS \"is_album: bool\" \
+         FROM playlist_tracks pt JOIN tracks t ON t.id = pt.track_id \
+         WHERE pt.playlist_id = ? \
+         GROUP BY COALESCE(t.album_id, pt.track_id) \
+         ORDER BY MIN(pt.position) LIMIT ?",
+        entity_key(id),
+        i64::from(limit),
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut covers = Vec::with_capacity(rows.len());
+    for row in rows {
+        let uuid = Uuid::from_slice(&row.cover)?;
+        let prefix = if row.is_album {
+            IdPrefix::Album
+        } else {
+            IdPrefix::Track
+        };
+        covers.push(EntityId::from_uuid(prefix, uuid));
+    }
+    Ok(covers)
 }
 
 /// Returns a track's primary key bytes as an owned vector for a query bind.

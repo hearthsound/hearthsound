@@ -8,7 +8,7 @@
 //! finished session earns, which is why this endpoint resolves the id the same
 //! way `scrobble` does.
 
-use hearthsound_activity::{MAX_PLAYBACK_RATE, PlaybackReport, PlaybackState};
+use hearthsound_activity::{MAX_PLAYBACK_RATE, PlaybackOutcome, PlaybackReport, PlaybackState};
 
 use crate::auth::Call;
 use crate::browse;
@@ -148,7 +148,25 @@ pub async fn report_playback(call: Call) -> Encoded {
         now: crate::params::now_millis(),
     };
     match call.state().activity().reports().report(&report).await {
-        Ok(_) => call.encode(Response::ok()),
+        Ok(outcome) => {
+            if !call.vendor_enabled()
+                && matches!(outcome, PlaybackOutcome::Recorded(_))
+                && let Err(error) = call
+                    .state()
+                    .activity()
+                    .recent()
+                    .record_track_album(report.user_id, track.uuid(), report.now)
+                    .await
+            {
+                tracing::warn!(
+                    user = %report.user_id,
+                    track = %track,
+                    %error,
+                    "could not record the played track's album"
+                );
+            }
+            call.encode(Response::ok())
+        }
         Err(error) => call.encode(Response::failed(browse::failure("reportPlayback", &error))),
     }
 }

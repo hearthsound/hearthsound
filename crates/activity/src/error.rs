@@ -98,6 +98,10 @@ pub enum ActivityError {
     #[error(transparent)]
     Jobs(#[from] hearthsound_jobs::JobsError),
 
+    /// A stored recent item cannot be decoded.
+    #[error("stored recent item is corrupt: {0}")]
+    CorruptRecent(String),
+
     /// A stored playlist schedule holds a value outside its constraints.
     #[error("stored playlist schedule has an invalid value `{value}`")]
     CorruptSchedule {

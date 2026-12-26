@@ -952,3 +952,62 @@ async fn discovery_instance(fixture: &Fixture) -> uuid::Uuid {
     .unwrap();
     id
 }
+
+/// A playlist's vendor member names the cover albums of its first entries,
+/// once each, and a standard response carries no such member.
+#[tokio::test]
+async fn a_playlist_carries_its_distinct_covers_with_the_flag() {
+    let (fixture, seeded) = fixture().await;
+    let app = fixture.app();
+    let key = fixture.api_key.clone();
+    let tracks = [
+        seeded.alpha_tracks[0],
+        seeded.alpha_tracks[1],
+        seeded.bright_track,
+        seeded.cache_track,
+        seeded.delta_track,
+    ];
+    let playlist = fixture
+        .state
+        .activity()
+        .playlists()
+        .create(fixture.user_id.uuid(), "Covers Mix", None, false, &tracks)
+        .await
+        .unwrap();
+
+    let with_flag = get(
+        &app,
+        &format!(
+            "/rest/getPlaylist?id={}&apiKey={key}&hearthsound=1&f=json",
+            playlist.id
+        ),
+    )
+    .await;
+    assert_ok(&with_flag);
+    let body: serde_json::Value = serde_json::from_str(&with_flag.body).unwrap();
+    let covers = body["subsonic-response"]["playlist"]["hearthsound"]["covers"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no covers member: {}", with_flag.body));
+    let expected = [
+        seeded.alpha,
+        seeded.bright,
+        seeded.cache_album,
+        seeded.delta,
+    ];
+    assert_eq!(
+        covers,
+        &expected.map(|album| serde_json::Value::String(album.to_string()))
+    );
+
+    let standard = get(
+        &app,
+        &format!("/rest/getPlaylist?id={}&apiKey={key}&f=json", playlist.id),
+    )
+    .await;
+    assert_ok(&standard);
+    assert!(
+        !standard.body.contains("\"covers\""),
+        "a standard response carries no vendor member: {}",
+        standard.body
+    );
+}

@@ -1109,6 +1109,30 @@ impl RadioService {
         Ok(true)
     }
 
+    /// Builds one station card from a seed.
+    ///
+    /// # Parameters
+    ///
+    /// - `user`: the listener, for playlist visibility and play history.
+    /// - `seed`: the station's seed.
+    ///
+    /// # Returns
+    ///
+    /// The station card, or `None` when the seed's row does not exist or the
+    /// listener may not see the playlist.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RadioError`] when a read fails or a stored id is malformed.
+    pub async fn station(
+        &self,
+        user: Uuid,
+        seed: &StationSeed,
+    ) -> Result<Option<RadioStation>, RadioError> {
+        let mut connection = self.database.readers().acquire().await?;
+        stations::station(&mut connection, user, seed).await
+    }
+
     /// Lists the listener's Recommended Stations.
     ///
     /// # Parameters

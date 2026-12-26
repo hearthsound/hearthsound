@@ -25,6 +25,7 @@ use crate::play::Plays;
 use crate::play_queues::PlayQueues;
 use crate::playlists::Playlists;
 use crate::ratings;
+use crate::recent::RecentItems;
 use crate::reports::{InMemoryReports, PlaybackState};
 use crate::scrobble::ScrobbleOutbox;
 use crate::session::StreamSessions;
@@ -149,6 +150,8 @@ pub struct ActivityService {
     writer: SqlitePool,
     /// The `plays` table.
     plays: Plays,
+    /// The `recent_items` table.
+    recent: RecentItems,
     /// The playlist tables.
     playlists: Playlists,
     /// The saved play queue table.
@@ -288,6 +291,7 @@ impl ActivityService {
         ActivityService {
             writer: db.writer().clone(),
             plays: Plays::new(db).with_signal(signal.clone()),
+            recent: RecentItems::new(db),
             playlists: Playlists::new(db).with_signal(signal.clone()),
             queues: PlayQueues::new(db),
             bookmarks: Bookmarks::new(db),
@@ -317,6 +321,11 @@ impl ActivityService {
     /// Returns the `plays` repository.
     pub fn plays(&self) -> &Plays {
         &self.plays
+    }
+
+    /// Returns the `recent_items` repository.
+    pub fn recent(&self) -> &RecentItems {
+        &self.recent
     }
 
     /// Returns the playlist repository.

@@ -159,6 +159,10 @@ fn api_router() -> OpenApiRouter<NativeState> {
             routes::me::patch_settings
         ))
         .routes(routes!(routes::me::list_my_folders))
+        .routes(routes!(
+            routes::recent::list_recent,
+            routes::recent::record_recent
+        ))
         .routes(routes!(routes::me_providers::list_provider_links))
         .routes(routes!(routes::me_providers::put_provider_config))
         .routes(routes!(routes::me_providers::put_playlist_schedule))

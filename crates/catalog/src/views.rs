@@ -145,6 +145,61 @@ impl EntityViews {
         EntityViews { database }
     }
 
+    /// Returns one album's reference, with its primary artist and whether a
+    /// cover is stored.
+    ///
+    /// Unlike [`EntityViews::album`], this reads the stored row without
+    /// completing its page or recording a view, which is what a list that
+    /// names the album needs.
+    ///
+    /// # Parameters
+    ///
+    /// - `id`: the album's client id.
+    ///
+    /// # Returns
+    ///
+    /// The reference, or `None` when no album has that row.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError`] when a read fails.
+    pub async fn album_reference(&self, id: EntityId) -> Result<Option<AlbumRef>, CatalogError> {
+        let mut connection = self.database.readers().acquire().await?;
+        let Some(album) = hearthsound_library::albums::get_album(
+            &mut connection,
+            EntityId::from_uuid(IdPrefix::Album, id.uuid()),
+        )
+        .await
+        .map_err(CatalogError::Library)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(album_ref(&mut connection, album).await?))
+    }
+
+    /// Returns one artist's reference, with whether a portrait is stored.
+    ///
+    /// Unlike [`EntityViews::artist`], this reads the stored row without
+    /// completing its page or recording a view, which is what a list that
+    /// names the artist needs.
+    ///
+    /// # Parameters
+    ///
+    /// - `id`: the artist's client id.
+    ///
+    /// # Returns
+    ///
+    /// The reference, or `None` when no artist has that row.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError`] when a read fails.
+    pub async fn artist_reference(&self, id: EntityId) -> Result<Option<ArtistRef>, CatalogError> {
+        let mut connection = self.database.readers().acquire().await?;
+        let rows = vec![id.uuid().as_bytes().to_vec()];
+        Ok(artist_refs(&mut connection, rows).await?.into_iter().next())
+    }
+
     /// Composes an artist's page.
     ///
     /// # Parameters

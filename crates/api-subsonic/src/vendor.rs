@@ -23,7 +23,7 @@ use uuid::Uuid;
 use crate::browse::failure;
 use crate::response::SubsonicError;
 use crate::state::SubsonicState;
-use crate::value::{Object, Value};
+use crate::value::{Array, Object, Value};
 
 /// The operation name reported when a decoration read fails.
 const OPERATION: &str = "hearthsound member";
@@ -146,6 +146,10 @@ async fn playlist_members(
             Ok(None) => continue,
             Err(error) => return Err(fail(&error)),
         };
+        let covers = match state.activity().playlists().covers(playlist.id, 8).await {
+            Ok(covers) => covers,
+            Err(error) => return Err(fail(&error)),
+        };
         let mut member = Object::new().set("temporary", playlist.is_temporary);
         if let Some(expires_at) = playlist.expires_at {
             member = member.set("expiresAt", expires_at);
@@ -153,6 +157,10 @@ async fn playlist_members(
         if let Some(name) = playlist.source_instance_name {
             member = member.set("generatedBy", name);
         }
+        member = member.set(
+            "covers",
+            Array::new(covers.iter().map(|cover| cover.to_string())),
+        );
         members.insert(raw.clone(), member);
     }
     Ok(members)

@@ -1,0 +1,28 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT COALESCE(t.album_id, pt.track_id) AS \"cover!: Vec<u8>\", (t.album_id IS NOT NULL) AS \"is_album: bool\" FROM playlist_tracks pt JOIN tracks t ON t.id = pt.track_id WHERE pt.playlist_id = ? GROUP BY COALESCE(t.album_id, pt.track_id) ORDER BY MIN(pt.position) LIMIT ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "cover!: Vec<u8>",
+        "ordinal": 0,
+        "type_info": "Blob",
+        "origin": "Expression"
+      },
+      {
+        "name": "is_album: bool",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      true,
+      false
+    ]
+  },
+  "hash": "a13545f7eb2a80bfd6dc5569c48a891491035600b382798d94db956e14b4235a"
+}

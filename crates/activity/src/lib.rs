@@ -94,6 +94,7 @@ mod playlist_schedule;
 mod playlists;
 pub mod radio;
 mod ratings;
+mod recent;
 mod reports;
 mod scrobble;
 mod service;
@@ -128,6 +129,7 @@ pub use radio::{
     RadioStation, StationSeed,
 };
 pub use ratings::{MAX_RATING, set_rating};
+pub use recent::{RECENT_ITEMS_MAX, RecentItem, RecentItems};
 pub use reports::{
     InMemoryReports, LISTENED_HALF_MS, MIN_TRACK_MS, PlaybackOutcome, PlaybackReport,
     PlaybackState, Recovery, SCROBBLE_DEDUPE_MS,

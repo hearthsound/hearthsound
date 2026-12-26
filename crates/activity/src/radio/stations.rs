@@ -7,35 +7,43 @@
 
 use std::collections::{HashMap, HashSet};
 
-use hearthsound_core::EntityKind;
+use hearthsound_core::{EntityId, EntityKind, IdPrefix};
 use sqlx::SqliteConnection;
 use uuid::Uuid;
 
+use crate::playlists::covers_on;
 use crate::radio::seed::{decode_blob, genre_display};
 use crate::radio::{
     GENRE_STOPLIST, MAX_STATIONS, MIN_STATION_PLAYS, RadioError, map_activity_error,
 };
 
-/// How an artist or genre station was seeded.
+/// How a radio station was seeded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StationSeed {
+    /// A track station.
+    Track(Uuid),
     /// An artist station.
     Artist(Uuid),
+    /// An album station.
+    Album(Uuid),
+    /// A playlist station.
+    Playlist(Uuid),
     /// A genre station, carrying the folded stored genre name.
     Genre(String),
 }
 
-/// One recommended station card.
+/// One station card: a recommended station or a station built from a seed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RadioStation {
     /// The station's seed.
     pub seed: StationSeed,
-    /// The artist name or the stored folded genre name.
+    /// The station's base name: the artist, genre, track, album or playlist
+    /// title, without the ` Radio` suffix.
     pub name: String,
-    /// The two artist names that make the subtitle, when there are any.
+    /// The artist names that make the subtitle, when there are any.
     pub names: Vec<String>,
-    /// Up to four album ids for the cover mosaic.
-    pub albums: Vec<Uuid>,
+    /// Up to four cover ids for the cover mosaic.
+    pub covers: Vec<EntityId>,
 }
 
 impl RadioStation {
@@ -43,11 +51,11 @@ impl RadioStation {
     ///
     /// # Returns
     ///
-    /// `<artist name> Radio` or `<genre display> Radio`.
+    /// The `<name> Radio` title, with the genre displayed in its readable form.
     pub fn title(&self) -> String {
         match &self.seed {
-            StationSeed::Artist(_) => format!("{} Radio", self.name),
             StationSeed::Genre(_) => format!("{} Radio", genre_display(&self.name)),
+            _ => format!("{} Radio", self.name),
         }
     }
 }
@@ -165,7 +173,10 @@ async fn artist_stations(
             seed: StationSeed::Artist(row.artist_id),
             name: row.name,
             names,
-            albums,
+            covers: albums
+                .into_iter()
+                .map(|album| EntityId::from_uuid(IdPrefix::Album, album))
+                .collect(),
         });
         if stations.len() >= limit {
             break;
@@ -287,18 +298,18 @@ async fn genre_stations(
         aggregate
             .albums
             .sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
-        let albums = aggregate
+        let covers = aggregate
             .albums
             .into_iter()
             .take(4)
-            .map(|(id, _)| id)
+            .map(|(id, _)| EntityId::from_uuid(IdPrefix::Album, id))
             .collect();
         let names = genre_artists(conn, user, cutoff, &name).await?;
         stations.push(RadioStation {
             seed: StationSeed::Genre(name.clone()),
             name,
             names,
-            albums,
+            covers,
         });
     }
     Ok(stations)
@@ -331,4 +342,282 @@ async fn genre_artists(
     .fetch_all(&mut *conn)
     .await?;
     Ok(rows.into_iter().map(|(name, _)| name).collect())
+}
+
+/// Builds one station card from a seed.
+///
+/// The card carries the seed's title, subtitle names and up to four cover
+/// ids. A station whose seed row is gone, or whose playlist is not visible to
+/// the listener, is `None`.
+///
+/// # Parameters
+///
+/// - `conn`: the reader connection to query on.
+/// - `user`: the listener, for playlist visibility and play history.
+/// - `seed`: the station's seed.
+///
+/// # Returns
+///
+/// The station card, or `None` when the seed's row does not exist or the
+/// listener may not see the playlist.
+///
+/// # Errors
+///
+/// Returns [`RadioError`] when a read fails or a stored id is malformed.
+pub(crate) async fn station(
+    conn: &mut SqliteConnection,
+    user: Uuid,
+    seed: &StationSeed,
+) -> Result<Option<RadioStation>, RadioError> {
+    match seed {
+        StationSeed::Artist(id) => {
+            let Some(artist) = hearthsound_library::artists::get_artist(
+                conn,
+                EntityId::from_uuid(IdPrefix::Artist, *id),
+            )
+            .await?
+            else {
+                return Ok(None);
+            };
+            let names = artist_names(conn, *id).await?;
+            let albums = artist_albums(conn, user, 0, *id).await?;
+            let covers = if albums.is_empty() {
+                vec![EntityId::from_uuid(IdPrefix::Artist, *id)]
+            } else {
+                albums
+                    .into_iter()
+                    .map(|album| EntityId::from_uuid(IdPrefix::Album, album))
+                    .collect()
+            };
+            Ok(Some(RadioStation {
+                seed: seed.clone(),
+                name: artist.name,
+                names,
+                covers,
+            }))
+        }
+        StationSeed::Genre(name) => {
+            if name.is_empty() {
+                return Ok(None);
+            }
+            let names = genre_artists(conn, user, 0, name).await?;
+            let albums = genre_album_ids(conn, user, name, 4).await?;
+            let covers = albums
+                .into_iter()
+                .map(|album| EntityId::from_uuid(IdPrefix::Album, album))
+                .collect();
+            Ok(Some(RadioStation {
+                seed: seed.clone(),
+                name: name.clone(),
+                names,
+                covers,
+            }))
+        }
+        StationSeed::Track(id) => {
+            let Some(track) = hearthsound_library::tracks::get_track(
+                conn,
+                EntityId::from_uuid(IdPrefix::Track, *id),
+            )
+            .await?
+            else {
+                return Ok(None);
+            };
+            let title = track.title;
+            let mut names = primary_artist(conn, *id).await?;
+            if names.is_empty()
+                && let Some(display) = track.display_artist.filter(|name| !name.is_empty())
+            {
+                names.push(display);
+            }
+            let covers = vec![
+                track
+                    .album_id
+                    .unwrap_or(EntityId::from_uuid(IdPrefix::Track, *id)),
+            ];
+            Ok(Some(RadioStation {
+                seed: seed.clone(),
+                name: title,
+                names,
+                covers,
+            }))
+        }
+        StationSeed::Album(id) => {
+            let Some(album) = hearthsound_library::albums::get_album(
+                conn,
+                EntityId::from_uuid(IdPrefix::Album, *id),
+            )
+            .await?
+            else {
+                return Ok(None);
+            };
+            let title = album.title;
+            let mut names: Vec<String> = album
+                .display_artist
+                .filter(|name| !name.is_empty())
+                .into_iter()
+                .collect();
+            if names.is_empty() {
+                names = album_primary_artist(conn, *id).await?;
+            }
+            Ok(Some(RadioStation {
+                seed: seed.clone(),
+                name: title,
+                names,
+                covers: vec![EntityId::from_uuid(IdPrefix::Album, *id)],
+            }))
+        }
+        StationSeed::Playlist(id) => {
+            let name: Option<String> = sqlx::query_scalar(
+                "SELECT name FROM playlists WHERE id = ? \
+                 AND (owner_user_id = ? OR is_public = 1)",
+            )
+            .bind(id.as_bytes().as_slice())
+            .bind(user.as_bytes().as_slice())
+            .fetch_optional(&mut *conn)
+            .await?;
+            let Some(name) = name else {
+                return Ok(None);
+            };
+            let names = playlist_primary_artists(conn, *id).await?;
+            let covers = covers_on(conn, EntityId::from_uuid(IdPrefix::Playlist, *id), 4)
+                .await
+                .map_err(map_activity_error)?;
+            Ok(Some(RadioStation {
+                seed: seed.clone(),
+                name,
+                names,
+                covers,
+            }))
+        }
+    }
+}
+
+/// Reads the primary credited artist name of one track.
+///
+/// # Parameters
+///
+/// - `conn`: the reader connection to query on.
+/// - `track_id`: the track's row id.
+///
+/// # Returns
+///
+/// The primary artist's name, or an empty list when the track credits none.
+///
+/// # Errors
+///
+/// Returns [`RadioError::Database`] when the read fails.
+async fn primary_artist(
+    conn: &mut SqliteConnection,
+    track_id: Uuid,
+) -> Result<Vec<String>, RadioError> {
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT a.name FROM track_artists ta JOIN artists a ON a.id = ta.artist_id \
+         WHERE ta.track_id = ? ORDER BY ta.position LIMIT 1",
+    )
+    .bind(track_id.as_bytes().as_slice())
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(rows.into_iter().filter(|name| !name.is_empty()).collect())
+}
+
+/// Reads the primary credited artist name of one album.
+///
+/// # Parameters
+///
+/// - `conn`: the reader connection to query on.
+/// - `album_id`: the album's row id.
+///
+/// # Returns
+///
+/// The primary artist's name, or an empty list when the album credits none.
+///
+/// # Errors
+///
+/// Returns [`RadioError::Database`] when the read fails.
+async fn album_primary_artist(
+    conn: &mut SqliteConnection,
+    album_id: Uuid,
+) -> Result<Vec<String>, RadioError> {
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT a.name FROM album_artists aa JOIN artists a ON a.id = aa.artist_id \
+         WHERE aa.album_id = ? ORDER BY aa.position LIMIT 1",
+    )
+    .bind(album_id.as_bytes().as_slice())
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(rows.into_iter().filter(|name| !name.is_empty()).collect())
+}
+
+/// Reads the first two distinct primary artists of a playlist.
+///
+/// # Parameters
+///
+/// - `conn`: the reader connection to query on.
+/// - `playlist_id`: the playlist's row id.
+///
+/// # Returns
+///
+/// Up to two artist names, in the order their first song appears.
+///
+/// # Errors
+///
+/// Returns [`RadioError::Database`] when the read fails.
+async fn playlist_primary_artists(
+    conn: &mut SqliteConnection,
+    playlist_id: Uuid,
+) -> Result<Vec<String>, RadioError> {
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT a.name FROM playlist_tracks pt \
+         JOIN track_artists ta ON ta.track_id = pt.track_id AND ta.position = 0 \
+         JOIN artists a ON a.id = ta.artist_id \
+         WHERE pt.playlist_id = ? \
+         GROUP BY a.id, a.name \
+         ORDER BY MIN(pt.position) LIMIT 2",
+    )
+    .bind(playlist_id.as_bytes().as_slice())
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(rows.into_iter().filter(|name| !name.is_empty()).collect())
+}
+
+/// Reads up to `limit` album ids the listener played in one genre, newest
+/// first.
+///
+/// # Parameters
+///
+/// - `conn`: the reader connection to query on.
+/// - `user`: the listener.
+/// - `genre`: the folded stored genre name.
+/// - `limit`: the most albums to return.
+///
+/// # Returns
+///
+/// The album row ids, newest play first, ties by album id.
+///
+/// # Errors
+///
+/// Returns [`RadioError::Database`] when the read fails and
+/// [`RadioError::Corrupt`] when a stored id is malformed.
+async fn genre_album_ids(
+    conn: &mut SqliteConnection,
+    user: Uuid,
+    genre: &str,
+    limit: i64,
+) -> Result<Vec<Uuid>, RadioError> {
+    let rows: Vec<Vec<u8>> = sqlx::query_scalar(
+        "SELECT t.album_id FROM plays p JOIN tracks t ON t.id = p.track_id \
+         WHERE p.user_id = ? AND p.audio_delivered = 1 AND t.album_id IS NOT NULL \
+           AND (EXISTS (SELECT 1 FROM track_genres tg JOIN genres g ON g.id = tg.genre_id \
+                        WHERE tg.track_id = t.id AND g.name = ?) \
+             OR EXISTS (SELECT 1 FROM album_genres ag JOIN genres g ON g.id = ag.genre_id \
+                        WHERE ag.album_id = t.album_id AND g.name = ?)) \
+         GROUP BY t.album_id ORDER BY MAX(p.started_at) DESC, t.album_id LIMIT ?",
+    )
+    .bind(user.as_bytes().as_slice())
+    .bind(genre)
+    .bind(genre)
+    .bind(limit)
+    .fetch_all(&mut *conn)
+    .await?;
+    rows.iter().map(|bytes| decode_blob(bytes)).collect()
 }

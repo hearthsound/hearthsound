@@ -3815,6 +3815,120 @@
         ]
       }
     },
+    "/api/v1/me/recently-played": {
+      "get": {
+        "tags": [
+          "me"
+        ],
+        "summary": "Lists what the caller recently chose to play\n(`GET /api/v1/me/recently-played`).",
+        "description": "# Parameters\n\n- `authed`: the caller.\n- `state`: the shared services.\n- `query`: the optional limit.\n\n# Returns\n\nUp to `limit` recent items, newest first, with missing, invisible and\nmerge-duplicate rows left out.\n\n# Errors\n\nAnswers `internal` when a read fails.",
+        "operationId": "list_recent",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Maximum items to return, clamped to 1..=100; absent returns 20",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The recent items, newest first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecentList"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid credential",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "me"
+        ],
+        "summary": "Records what the caller chose to play (`POST /api/v1/me/recently-played`).",
+        "description": "# Parameters\n\n- `authed`: the caller.\n- `state`: the shared services.\n- `body`: the kind and the id or station seed.\n\n# Returns\n\n`204 No Content` on success. A `track` whose album is missing records\nnothing and still answers `204`.\n\n# Errors\n\nAnswers `invalid-request` (400) for an unknown kind, a missing field, a\nwrong id prefix or a queue station seed, `not-found` (404) when the item\ndoes not exist or the playlist is not visible to the caller, and `internal`\nwhen a read or write fails.",
+        "operationId": "record_recent",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RecordRecentRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Recorded"
+          },
+          "400": {
+            "description": "An invalid kind, id or station seed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid credential",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The item does not exist or the playlist may not be seen",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ]
+      }
+    },
     "/api/v1/me/settings": {
       "get": {
         "tags": [
@@ -7091,7 +7205,7 @@
       },
       "RadioStationView": {
         "type": "object",
-        "description": "One Recommended Stations card.",
+        "description": "One station card: a Recommended Station or a station built from a seed.",
         "required": [
           "kind",
           "title",
@@ -7104,29 +7218,29 @@
             "items": {
               "type": "string"
             },
-            "description": "Up to four album client ids for the cover mosaic."
+            "description": "Up to four cover client ids for the cover mosaic: albums, or the\nartist or track id when no album is named."
           },
           "genre": {
             "type": [
               "string",
               "null"
             ],
-            "description": "The folded genre name for a genre station; `null` for an artist."
+            "description": "The folded genre name for a genre station; `null` otherwise."
           },
           "id": {
             "type": [
               "string",
               "null"
             ],
-            "description": "The artist client id for an artist station; `null` for a genre."
+            "description": "The seed's client id for a track, artist, album or playlist station;\n`null` for a genre station."
           },
           "kind": {
             "type": "string",
-            "description": "`artist` or `genre`."
+            "description": "The seed kind: `track`, `artist`, `album`, `playlist` or `genre`."
           },
           "subtitle": {
             "type": "string",
-            "description": "The subtitle naming the similar or most played artists."
+            "description": "The subtitle naming the seed's or the similar artists."
           },
           "title": {
             "type": "string",
@@ -7176,6 +7290,148 @@
           "title": {
             "type": "string",
             "description": "The station title."
+          }
+        }
+      },
+      "RecentItemView": {
+        "type": "object",
+        "description": "One Recently Played card.",
+        "required": [
+          "kind",
+          "playedAt"
+        ],
+        "properties": {
+          "album": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AlbumSummary",
+                "description": "The album card, for an album item."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "artist": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ArtistSummary",
+                "description": "The artist card, for an artist item."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "kind": {
+            "type": "string",
+            "description": "`album`, `artist`, `playlist` or `station`."
+          },
+          "playedAt": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When the caller last chose the item, in unix milliseconds."
+          },
+          "playlist": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RecentPlaylistView",
+                "description": "The playlist card, for a playlist item."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "station": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RadioStationView",
+                "description": "The station card, for a station item."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "RecentList": {
+        "type": "object",
+        "description": "The Recently Played answer.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RecentItemView"
+            },
+            "description": "The recent items, newest first."
+          }
+        }
+      },
+      "RecentPlaylistView": {
+        "type": "object",
+        "description": "One playlist card in Recently Played.",
+        "required": [
+          "id",
+          "name",
+          "songCount",
+          "covers"
+        ],
+        "properties": {
+          "covers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Up to eight cover client ids: album ids, or track ids for tracks with\nno album."
+          },
+          "id": {
+            "type": "string",
+            "description": "The playlist's client id (`pl_...`)."
+          },
+          "name": {
+            "type": "string",
+            "description": "The playlist's name."
+          },
+          "songCount": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many songs the playlist holds."
+          }
+        }
+      },
+      "RecordRecentRequest": {
+        "type": "object",
+        "description": "The request body of `POST /api/v1/me/recently-played`.",
+        "required": [
+          "kind"
+        ],
+        "properties": {
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The item's client id for the album, artist, playlist and track kinds."
+          },
+          "kind": {
+            "type": "string",
+            "description": "What the caller chose: `album`, `artist`, `playlist`, `track` or\n`station`."
+          },
+          "seed": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RadioSeedRequest",
+                "description": "The station seed for the station kind."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },

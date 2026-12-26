@@ -121,29 +121,34 @@ pub struct RadioStationList {
     pub stations: Vec<RadioStationView>,
 }
 
-/// One Recommended Stations card.
+/// One station card: a Recommended Station or a station built from a seed.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RadioStationView {
-    /// `artist` or `genre`.
+    /// The seed kind: `track`, `artist`, `album`, `playlist` or `genre`.
     pub kind: String,
-    /// The artist client id for an artist station; `null` for a genre.
+    /// The seed's client id for a track, artist, album or playlist station;
+    /// `null` for a genre station.
     pub id: Option<String>,
-    /// The folded genre name for a genre station; `null` for an artist.
+    /// The folded genre name for a genre station; `null` otherwise.
     pub genre: Option<String>,
     /// The station title.
     pub title: String,
-    /// The subtitle naming the similar or most played artists.
+    /// The subtitle naming the seed's or the similar artists.
     pub subtitle: String,
-    /// Up to four album client ids for the cover mosaic.
+    /// Up to four cover client ids for the cover mosaic: albums, or the
+    /// artist or track id when no album is named.
     pub covers: Vec<String>,
 }
 
 /// A validated start seed with its response fields.
-struct ParsedSeed {
-    seed: RadioSeed,
-    seed_id: Option<String>,
-    genre: Option<String>,
+pub(crate) struct ParsedSeed {
+    /// The activity engine seed.
+    pub(crate) seed: RadioSeed,
+    /// The seed's client id, for an id seed.
+    pub(crate) seed_id: Option<String>,
+    /// The folded genre name, for a genre seed.
+    pub(crate) genre: Option<String>,
 }
 
 /// Parses one client id that must carry `prefix`, answering a bad-request problem.
@@ -185,7 +190,7 @@ fn parse_seed_id(field: &str, value: &str, prefix: IdPrefix) -> Result<Uuid, Pro
 ///
 /// Returns `invalid-request` for an unknown kind, a missing field or a wrong id
 /// prefix.
-fn parse_seed(seed: RadioSeedRequest) -> Result<ParsedSeed, Problem> {
+pub(crate) fn parse_seed(seed: RadioSeedRequest) -> Result<ParsedSeed, Problem> {
     let kind = seed.kind.trim();
     let require_id =
         |prefix: IdPrefix| -> Result<(RadioSeed, Option<String>, Option<String>), Problem> {
@@ -435,6 +440,51 @@ fn station_subtitle(names: &[String]) -> String {
     }
 }
 
+/// Builds the view of one station card.
+///
+/// # Parameters
+///
+/// - `station`: the station card.
+///
+/// # Returns
+///
+/// The view the native API and Recently Played serve for the station.
+pub(crate) fn station_view(
+    station: &hearthsound_activity::radio::RadioStation,
+) -> RadioStationView {
+    let (kind, id, genre) = match &station.seed {
+        StationSeed::Track(track) => (
+            "track",
+            Some(EntityId::from_uuid(IdPrefix::Track, *track).to_string()),
+            None,
+        ),
+        StationSeed::Artist(artist) => (
+            "artist",
+            Some(EntityId::from_uuid(IdPrefix::Artist, *artist).to_string()),
+            None,
+        ),
+        StationSeed::Album(album) => (
+            "album",
+            Some(EntityId::from_uuid(IdPrefix::Album, *album).to_string()),
+            None,
+        ),
+        StationSeed::Playlist(playlist) => (
+            "playlist",
+            Some(EntityId::from_uuid(IdPrefix::Playlist, *playlist).to_string()),
+            None,
+        ),
+        StationSeed::Genre(name) => ("genre", None, Some(name.clone())),
+    };
+    RadioStationView {
+        kind: kind.to_owned(),
+        id,
+        genre,
+        title: station.title(),
+        subtitle: station_subtitle(&station.names),
+        covers: station.covers.iter().map(EntityId::to_string).collect(),
+    }
+}
+
 /// Starts a radio station (`POST /api/v1/radio`).
 ///
 /// # Parameters
@@ -601,30 +651,6 @@ pub async fn list_radio_stations(
         .stations(user, now_millis(), window_days, limit)
         .await
         .map_err(|error| radio_problem(error, "listing recommended stations"))?;
-    let stations = stations
-        .into_iter()
-        .map(|station| {
-            let (kind, id, genre) = match &station.seed {
-                StationSeed::Artist(artist) => (
-                    "artist",
-                    Some(EntityId::from_uuid(IdPrefix::Artist, *artist).to_string()),
-                    None,
-                ),
-                StationSeed::Genre(name) => ("genre", None, Some(name.clone())),
-            };
-            RadioStationView {
-                kind: kind.to_owned(),
-                id,
-                genre,
-                title: station.title(),
-                subtitle: station_subtitle(&station.names),
-                covers: station
-                    .albums
-                    .iter()
-                    .map(|album| EntityId::from_uuid(IdPrefix::Album, *album).to_string())
-                    .collect(),
-            }
-        })
-        .collect();
+    let stations = stations.iter().map(station_view).collect();
     Ok(Json(RadioStationList { stations }))
 }

@@ -23,6 +23,7 @@ mod plugin_admin;
 mod prefetch;
 mod queue;
 mod radio;
+mod recent;
 mod reload;
 mod save_folder;
 mod scope;

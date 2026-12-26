@@ -18,6 +18,7 @@ pub mod me;
 pub mod me_providers;
 pub mod playlists;
 pub mod radio;
+pub mod recent;
 pub mod search;
 pub mod session;
 pub mod setup;

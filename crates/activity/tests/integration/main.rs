@@ -16,5 +16,6 @@ mod playlists;
 mod plays;
 mod radio;
 mod ratings;
+mod recent;
 mod reports;
 mod scrobbles;

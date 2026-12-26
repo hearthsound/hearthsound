@@ -13,7 +13,7 @@
 //! that is not a track, is accepted and discarded: a client's play history must
 //! reference a row the server has.
 
-use hearthsound_activity::Scrobble;
+use hearthsound_activity::{Scrobble, ScrobbleOutcome};
 use hearthsound_core::{EntityId, EntityKind, IdPrefix};
 
 use crate::auth::Call;
@@ -111,9 +111,29 @@ pub async fn scrobble(call: Call) -> Encoded {
             started_at,
             listened_ms: 0,
         };
-        if let Err(error) = call.state().activity().scrobble(&scrobble).await {
-            tracing::error!(error = %error, track = %track_id, "could not record a play");
-            return call.encode(Response::failed(SubsonicError::generic()));
+        match call.state().activity().scrobble(&scrobble).await {
+            Ok(outcome) => {
+                if !call.vendor_enabled()
+                    && matches!(outcome, ScrobbleOutcome::Recorded(_))
+                    && let Err(error) = call
+                        .state()
+                        .activity()
+                        .recent()
+                        .record_track_album(user_id, track_id.uuid(), started_at)
+                        .await
+                {
+                    tracing::warn!(
+                        user = %user_id,
+                        track = %track_id,
+                        %error,
+                        "could not record the played track's album"
+                    );
+                }
+            }
+            Err(error) => {
+                tracing::error!(error = %error, track = %track_id, "could not record a play");
+                return call.encode(Response::failed(SubsonicError::generic()));
+            }
         }
     }
 
