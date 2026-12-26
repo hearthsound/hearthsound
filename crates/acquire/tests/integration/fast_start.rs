@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use hearthsound_acquire::orchestrator::{AcquireOutcome, AcquireRequest};
 use hearthsound_acquire::prewarm::PrewarmScope;
 use hearthsound_core::events::ServerEvent;
-use hearthsound_core::{AcquisitionState, EntityId, Priority, QualityTier};
+use hearthsound_core::{AcquisitionState, EntityId, FailureReason, Priority, QualityTier};
 use hearthsound_media::handoff::HandoffSignal;
 use hearthsound_test_support::audio::{AudioFixture, AudioFormat, Signal};
 use serde_json::{Value, json};
@@ -35,6 +35,13 @@ const ONE_SLOT_ENV: [(&str, &str); 4] = [
     ("HEARTHSOUND__ACQUISITION__FAST_START__INSTANCE", "fast"),
     ("HEARTHSOUND__ACQUISITION__FAST_START__WHEN", "always"),
     ("HEARTHSOUND__ACQUISITION__MAX_CONCURRENT", "1"),
+];
+
+/// The environment that turns fast start on for the default `acq` instance.
+const FAST_START_ACQ_ENV: [(&str, &str); 3] = [
+    ("HEARTHSOUND__ACQUISITION__FAST_START__ENABLED", "true"),
+    ("HEARTHSOUND__ACQUISITION__FAST_START__INSTANCE", INSTANCE),
+    ("HEARTHSOUND__ACQUISITION__FAST_START__WHEN", "always"),
 ];
 
 /// A candidate with a chosen duration in milliseconds.
@@ -617,4 +624,164 @@ async fn a_prewarmed_track_starts_its_fast_start_without_searching_again() {
         "the fast start used the prewarm's search instead of its own"
     );
     assert_eq!(env.downloads_started("fast").await, 1);
+}
+
+/// A look-ahead request that fails below the quality profile and sets a
+/// cooldown does not hold the play that comes next.
+#[tokio::test]
+async fn a_failed_prefetch_does_not_block_a_play() {
+    let env = Env::new(
+        config(
+            json!([candidate("cand-1", "mp3", Some(64))]),
+            "normal",
+            0,
+            "downloads",
+            ".flac",
+        ),
+        InstanceLimits::default(),
+        &FAST_START_ACQ_ENV,
+    )
+    .await;
+    let track = env.remote_track("Hello Song", "Hello Artist").await;
+    env.start();
+
+    let prefetched = env
+        .orchestrator
+        .request(AcquireRequest::new(
+            track,
+            Priority::Queue,
+            "look-ahead prefetch",
+        ))
+        .await
+        .unwrap();
+    let id = prefetched
+        .acquisition_id()
+        .expect("the prefetch admits an acquisition");
+    let row = env.wait_for_terminal(id).await;
+    assert_eq!(row.state, AcquisitionState::Failed);
+    assert_eq!(row.failure_reason, Some(FailureReason::NoAcceptableQuality));
+    assert!(
+        env.track(track).await.unavailable_until.is_some(),
+        "a failed prefetch cools the track down"
+    );
+
+    let played = env
+        .orchestrator
+        .request(AcquireRequest::new(
+            track,
+            Priority::Play,
+            "user pressed play",
+        ))
+        .await
+        .unwrap();
+    assert!(
+        matches!(played, AcquireOutcome::Started(_)),
+        "a failed prefetch must not hold a play, got {played:?}"
+    );
+}
+
+/// A play that fails still holds the next play for the cooldown.
+#[tokio::test]
+async fn a_failed_play_still_cools_down() {
+    let env = Env::new(
+        config(
+            json!([candidate("cand-1", "mp3", Some(64))]),
+            "normal",
+            0,
+            "downloads",
+            ".flac",
+        ),
+        InstanceLimits::default(),
+        &FAST_START_ACQ_ENV,
+    )
+    .await;
+    let track = env.remote_track("Hello Song", "Hello Artist").await;
+    env.start();
+
+    let played = env
+        .orchestrator
+        .request(AcquireRequest::new(
+            track,
+            Priority::Play,
+            "user pressed play",
+        ))
+        .await
+        .unwrap();
+    let id = played
+        .acquisition_id()
+        .expect("the play admits an acquisition");
+    let row = env.wait_for_terminal(id).await;
+    assert_eq!(row.state, AcquisitionState::Failed);
+    assert_eq!(row.failure_reason, Some(FailureReason::NoAcceptableQuality));
+    assert_eq!(row.priority, Priority::Play);
+    assert!(
+        env.track(track).await.unavailable_until.is_some(),
+        "a failed play cools the track down"
+    );
+
+    let refused = env
+        .orchestrator
+        .request(AcquireRequest::new(
+            track,
+            Priority::Play,
+            "user pressed play again",
+        ))
+        .await
+        .unwrap();
+    assert!(
+        matches!(refused, AcquireOutcome::CoolingDown { .. }),
+        "a failed play must hold the next play, got {refused:?}"
+    );
+}
+
+/// A prewarm may name a track whose cooldown a failed look-ahead request set.
+#[tokio::test]
+async fn a_failed_prefetch_can_be_prewarmed() {
+    let env = Env::new(
+        config(
+            json!([candidate("cand-1", "mp3", Some(64))]),
+            "normal",
+            0,
+            "downloads",
+            ".flac",
+        ),
+        InstanceLimits::default(),
+        &FAST_START_ACQ_ENV,
+    )
+    .await;
+    let track = env.remote_track("Hello Song", "Hello Artist").await;
+    env.start();
+
+    let prefetched = env
+        .orchestrator
+        .request(AcquireRequest::new(
+            track,
+            Priority::Queue,
+            "look-ahead prefetch",
+        ))
+        .await
+        .unwrap();
+    let id = prefetched
+        .acquisition_id()
+        .expect("the prefetch admits an acquisition");
+    let row = env.wait_for_terminal(id).await;
+    assert_eq!(row.state, AcquisitionState::Failed);
+    assert_eq!(row.failure_reason, Some(FailureReason::NoAcceptableQuality));
+    assert!(
+        env.track(track).await.unavailable_until.is_some(),
+        "a failed prefetch cools the track down"
+    );
+
+    assert_eq!(
+        env.orchestrator
+            .prewarm(&[track], PrewarmScope::Focus)
+            .await
+            .unwrap(),
+        1,
+        "a look-ahead cooldown must not keep a prewarm from naming the track"
+    );
+    wait_for("the prewarm searched the fast-start instance", || async {
+        env.searches_started(INSTANCE).await == 1
+    })
+    .await;
 }

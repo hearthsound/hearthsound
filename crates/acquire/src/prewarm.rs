@@ -267,18 +267,29 @@ impl AcquisitionOrchestrator {
         let mut queued = 0;
         for (position, &track) in tracks.iter().take(PREWARM_MAX_TRACKS).enumerate() {
             let now = crate::now_millis();
-            let fetchable =
-                self.library()
-                    .get_track(track)
-                    .await?
-                    .is_some_and(|row| match row.availability {
-                        Availability::Remote => true,
-                        // A play tries a track again once its cooldown has passed.
-                        Availability::Unavailable => {
-                            row.unavailable_until.is_none_or(|until| until <= now)
-                        }
-                        _ => false,
-                    });
+            let track_row = self.library().get_track(track).await?;
+            let mut fetchable = match &track_row {
+                Some(row) => match row.availability {
+                    Availability::Remote => true,
+                    // A play tries a track again once its cooldown has passed.
+                    Availability::Unavailable => {
+                        row.unavailable_until.is_none_or(|until| until <= now)
+                    }
+                    _ => false,
+                },
+                None => false,
+            };
+            if !fetchable
+                && matches!(
+                    track_row.as_ref().map(|row| row.availability),
+                    Some(Availability::Unavailable)
+                )
+            {
+                // A cooldown a look-ahead attempt set does not hold a play, so
+                // a prewarm may still name the track.
+                let mut conn = self.database().readers().acquire().await?;
+                fetchable = self.play_may_ignore_cooldown(&mut conn, track).await?;
+            }
             if !fetchable {
                 continue;
             }

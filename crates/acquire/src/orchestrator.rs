@@ -1123,6 +1123,52 @@ impl AcquisitionOrchestrator {
         self.inner.staging_root.join(acquisition_id.to_string())
     }
 
+    /// Says whether a play may ignore a track's cooldown.
+    ///
+    /// A failed look-ahead attempt - a prefetch or prewarm at any priority
+    /// above [`Priority::Play`] - sets the track's cooldown from the quality
+    /// and search rules a background request applies. A play can be served by
+    /// fast start at a lower quality, so the cooldown of such an attempt must
+    /// not hold it back. A play that then fails writes its own `play` row, and
+    /// the next play is held by the ordinary cooldown.
+    ///
+    /// # Parameters
+    ///
+    /// - `conn`: the connection or transaction to read the latest acquisition
+    ///   on. The caller holds the writer transaction when this decides
+    ///   admission.
+    /// - `track`: the track whose cooldown is being judged.
+    ///
+    /// # Returns
+    ///
+    /// `true` only when fast start is enabled with an instance to download
+    /// through, and the track's latest acquisition failed at a priority other
+    /// than [`Priority::Play`]. A track without an acquisition, or whose latest
+    /// row is still running or succeeded, answers `false`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error that stopped the read.
+    pub(crate) async fn play_may_ignore_cooldown(
+        &self,
+        conn: &mut SqliteConnection,
+        track: EntityId,
+    ) -> Result<bool, AcquireError> {
+        if !self
+            .settings()
+            .current()
+            .get(keys::ACQUISITION_FAST_START_ENABLED)
+            .unwrap_or(false)
+            || self.fast_start_target().is_none()
+        {
+            return Ok(false);
+        }
+        let latest = repo::latest_for_tracks(conn, &[track]).await?;
+        Ok(latest.get(&track).is_some_and(|row| {
+            row.state == AcquisitionState::Failed && row.priority != Priority::Play
+        }))
+    }
+
     /// Admits or joins an acquisition for one track.
     ///
     /// Admission is decided in one write transaction, so two requests for the
@@ -1267,16 +1313,26 @@ impl AcquisitionOrchestrator {
         if !request.force && track.availability == Availability::Unavailable {
             let until = track.unavailable_until.unwrap_or(0);
             if until > crate::now_millis() {
-                tracing::debug!(
-                    track = %track.id,
-                    unavailable_until = until,
-                    "refused an acquire request while the track cools down"
-                );
-                tx.rollback().await?;
-                return Ok(AcquireOutcome::CoolingDown {
-                    track_id: track.id,
-                    unavailable_until: until,
-                });
+                let ignored = request.priority == Priority::Play
+                    && self.play_may_ignore_cooldown(&mut tx, track.id).await?;
+                if ignored {
+                    tracing::debug!(
+                        track = %track.id,
+                        unavailable_until = until,
+                        "a play ignored the cooldown of a look-ahead attempt"
+                    );
+                } else {
+                    tracing::debug!(
+                        track = %track.id,
+                        unavailable_until = until,
+                        "refused an acquire request while the track cools down"
+                    );
+                    tx.rollback().await?;
+                    return Ok(AcquireOutcome::CoolingDown {
+                        track_id: track.id,
+                        unavailable_until: until,
+                    });
+                }
             }
         }
 
