@@ -5,6 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.2] - 2026-12-26
+
+Recently Played records what you chose to play, a failed look-ahead no longer blocks a play, and playlists carry their cover ids.
+
+### Added
+
+- `GET` and `POST /api/v1/me/recently-played`: the user's recently chosen albums, artists, playlists and stations, newest first, with a station's badge and seed details; a station's songs and a playlist's songs do not add their albums.
+- Scrobbles and playback reports from other Subsonic clients record the track's album in Recently Played; the web client records the album, artist, playlist or station it chose.
+- Playlist responses with `hearthsound=1` include `hearthsound.covers`: up to eight album or track ids in playlist order for the cover grid.
+
+### Changed
+
+- A play request ignores the cooldown of a failed look-ahead or prewarm attempt when fast start is enabled, so a song whose only copy is below the quality minimum plays through fast start instead of waiting six hours; prewarm searches ignore that cooldown too. A failed play still sets the cooldown.
+- The server embeds web client 0.9.1: long station titles ellipsize in the queue, the Autoplay switch appears only for normal queues and queue Autoplay with Stop Radio removed, temporary failures retry automatically and an automatically chosen failing song skips silently, and Recently Played and four-cover playlist grids are shown.
+
+### Fixed
+
+- A station's plays still count for scrobbles, Most Played and Recommended Stations, while its songs no longer add their albums to Recently Played.
+
+Compare: <https://github.com/hearthsound/hearthsound/compare/v0.7.1...v0.7.2>
+
 ## [0.7.1] - 2026-12-26
 
 Radio stations now play songs similar to the songs they start from, and no longer say "No similar music" when a music catalog is busy.
