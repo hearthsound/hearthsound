@@ -97,6 +97,9 @@ pub const LEGACY_CATALOG_V5: &str = "com.example.legacy-catalog-v5-0.1.0.hsplugi
 /// The archive file name of the catalog fixture built for plugin API 0.6.0.
 pub const LEGACY_CATALOG_V6: &str = "com.example.legacy-catalog-v6-0.1.0.hsplugin";
 
+/// The archive file name of the catalog fixture built for plugin API 0.7.0.
+pub const LEGACY_CATALOG_V7: &str = "com.example.legacy-catalog-v7-0.1.0.hsplugin";
+
 /// The archive file name of the key-value fixture, whose search reports a
 /// `host-kv` read.
 pub const KV_FIXTURE: &str = "com.example.kv-fixture-0.1.0.hsplugin";

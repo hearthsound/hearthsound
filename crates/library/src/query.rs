@@ -1290,7 +1290,7 @@ pub async fn tracks_by_genre(
 /// # Returns
 ///
 /// The trimmed, lowercase name.
-fn fold_genre(genre: &str) -> String {
+pub fn fold_genre(genre: &str) -> String {
     genre.trim().to_lowercase()
 }
 
@@ -2270,6 +2270,61 @@ async fn playlist_visible(
     .fetch_one(&mut *conn)
     .await?;
     Ok(visible != 0)
+}
+
+/// Lists queue items for an explicit list of tracks, in the given order.
+///
+/// The rows carry the same projection as [`queue`], but the scope is not
+/// filtered to the personal library: every stored track named is returned.
+/// Unknown ids are skipped, and ids are read in chunks of 500.
+///
+/// # Parameters
+///
+/// - `conn`: the connection or transaction to read on.
+/// - `user_id`: the account whose annotations are read.
+/// - `ids`: the track rows to project, in the order to return them.
+///
+/// # Returns
+///
+/// The projected items in input order, without the ids that have no row.
+///
+/// # Errors
+///
+/// Returns [`LibraryError`] when a query fails or a stored literal or id is
+/// malformed.
+pub async fn queue_items(
+    conn: &mut SqliteConnection,
+    user_id: Uuid,
+    ids: &[Uuid],
+) -> Result<Vec<QueueItem>, LibraryError> {
+    let user = user_id.as_bytes().to_vec();
+    let mut by_id: HashMap<Uuid, QueueItem> = HashMap::new();
+    for chunk in ids.chunks(500) {
+        let mut builder = QueryBuilder::<Sqlite>::new("");
+        push_queue_projection(&mut builder, &user);
+        builder.push(" FROM tracks t LEFT JOIN albums al ON al.id = t.album_id WHERE t.id IN (");
+        let mut separated = builder.separated(", ");
+        for id in chunk {
+            separated.push_bind(id.as_bytes().to_vec());
+        }
+        separated.push_unseparated(")");
+        let rows = builder
+            .build_query_as::<QueueRow>()
+            .fetch_all(&mut *conn)
+            .await?;
+        for row in rows {
+            let item = row.into_item()?;
+            let id = item.track_id.uuid();
+            by_id.insert(id, item);
+        }
+    }
+    let mut items = Vec::with_capacity(ids.len());
+    for id in ids {
+        if let Some(item) = by_id.remove(id) {
+            items.push(item);
+        }
+    }
+    Ok(items)
 }
 
 /// One stored queue row.

@@ -167,6 +167,28 @@ impl DiscoveryProvider for WasmDiscoveryProvider {
             .map_err(|error| self.map_error(error))
     }
 
+    /// A 0.7.0 plugin has no genre queries, so this answers nothing and never
+    /// calls the guest.
+    async fn genre_top_tracks(
+        &self,
+        _user: Option<&UserContext>,
+        _genre: &str,
+        _limit: u32,
+    ) -> Result<Vec<SuggestedTrack>, ProviderError> {
+        Ok(Vec::new())
+    }
+
+    /// A 0.7.0 plugin has no genre queries, so this answers nothing and never
+    /// calls the guest.
+    async fn genre_top_artists(
+        &self,
+        _user: Option<&UserContext>,
+        _genre: &str,
+        _limit: u32,
+    ) -> Result<Vec<SuggestedArtist>, ProviderError> {
+        Ok(Vec::new())
+    }
+
     async fn recommended_tracks(
         &self,
         user: &UserContext,

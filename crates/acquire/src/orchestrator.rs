@@ -74,6 +74,10 @@ use crate::search::SearchOutcome;
 /// process - the CLI - wrote.
 const SCHEDULER_TICK: Duration = Duration::from_secs(1);
 
+/// The percentage past which an acquisition that leaves the queue keeps
+/// downloading.
+const KEEP_PERCENT: u8 = 50;
+
 /// How long a resumed acquisition waits for a worker slot before looking again.
 ///
 /// A server that resumes more acquisitions than there are slots has to wait for
@@ -2844,6 +2848,114 @@ impl AcquisitionOrchestrator {
             return Ok(());
         }
         self.finish_cancelled(&row, Some("cancelled")).await
+    }
+
+    /// Reports whether an acquisition whose listener moved on still finishes.
+    ///
+    /// # Parameters
+    ///
+    /// - `track`: the track the acquisition targets.
+    /// - `row`: the acquisition's ledger row.
+    ///
+    /// # Returns
+    ///
+    /// `true` when the track is pinned, because it is wanted regardless of the
+    /// listener's queue, and `true` when the download is more than half done,
+    /// because finishing costs less than abandoning and acquiring again. A pin
+    /// that cannot be read keeps the acquisition, so an unreadable row never
+    /// throws away work.
+    ///
+    /// # Panics
+    ///
+    /// Never panics.
+    pub async fn worth_finishing(&self, track: EntityId, row: &AcquisitionRow) -> bool {
+        match self.library().track_is_pinned(track).await {
+            Ok(true) => return true,
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(
+                    track = %track,
+                    %error,
+                    "could not read a track's pins; its acquisition keeps running"
+                );
+                return true;
+            }
+        }
+        row.percent().is_some_and(|percent| percent > KEEP_PERCENT)
+    }
+
+    /// Abandons an acquisition the listener skipped away from.
+    ///
+    /// The acquisition is cancelled only when it is still running, belongs to
+    /// the caller, targets a track, and is neither pinned nor more than half
+    /// downloaded. A row already ended, an album acquisition, another account's
+    /// request and a pinned or nearly finished download are kept.
+    ///
+    /// # Parameters
+    ///
+    /// - `acquisition_id`: the acquisition to abandon.
+    /// - `user`: the listener who moved on.
+    ///
+    /// # Returns
+    ///
+    /// `true` when the acquisition was cancelled and `false` when it was kept.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AcquireError::UnknownAcquisition`] when no row has that id,
+    /// and the database or filesystem error that stopped the cancellation.
+    ///
+    /// # Panics
+    ///
+    /// Never panics.
+    pub async fn abandon(&self, acquisition_id: Uuid, user: Uuid) -> Result<bool, AcquireError> {
+        let Some(row) = self.inner.repository.get(acquisition_id).await? else {
+            return Err(AcquireError::UnknownAcquisition(acquisition_id));
+        };
+        if row.state.is_terminal() {
+            tracing::debug!(
+                acquisition = %acquisition_id,
+                %user,
+                reason = "ended",
+                "kept an abandoned acquisition"
+            );
+            return Ok(false);
+        }
+        let Some(track) = row.track_id else {
+            tracing::debug!(
+                acquisition = %acquisition_id,
+                %user,
+                reason = "album",
+                "kept an abandoned acquisition"
+            );
+            return Ok(false);
+        };
+        if row.requested_by != Some(user) {
+            tracing::debug!(
+                acquisition = %acquisition_id,
+                %user,
+                reason = "other-requester",
+                "kept an abandoned acquisition"
+            );
+            return Ok(false);
+        }
+        if self.worth_finishing(track, &row).await {
+            tracing::debug!(
+                acquisition = %acquisition_id,
+                %user,
+                reason = "pinned-or-half-done",
+                "kept an abandoned acquisition"
+            );
+            return Ok(false);
+        }
+        self.cancel(acquisition_id).await?;
+        tracing::debug!(
+            acquisition = %acquisition_id,
+            track = %track,
+            %user,
+            "cancelled an abandoned acquisition"
+        );
+        Ok(true)
     }
 
     /// Starts a new attempt for a failed or cancelled acquisition.

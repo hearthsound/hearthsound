@@ -1,4 +1,4 @@
-//! Adapters for `hearthsound:plugin@0.7.0`, the newest hosted plugin API.
+//! Adapters for `hearthsound:plugin@0.7.0`, the 0.7.0 hosted plugin API.
 //!
 //! Each module converts one interface's WIT types to core types and back; the
 //! host imports the guest calls live in [`state`].

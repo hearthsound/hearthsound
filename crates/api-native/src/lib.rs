@@ -33,6 +33,7 @@
 //! | `GET /api/v1/me/providers`, `PUT /api/v1/me/providers/{slug}/config`, `PUT /api/v1/me/providers/{slug}/playlist-schedule`, `POST`/`DELETE /api/v1/me/providers/{slug}/link`, `GET /api/v1/me/providers/{slug}/link/callback` | any user, own links |
 //! | `PUT /api/v1/playlists/{id}/order` | any user, own playlist |
 //! | `POST /api/v1/playlists/{id}/tracks` | any user, own playlist |
+//! | `POST /api/v1/radio`, `POST /api/v1/radio/{id}/tracks`, `GET /api/v1/radio/stations` | any user |
 //! | `GET`/`POST /api/v1/admin/users`, `GET`/`PATCH /api/v1/admin/users/{id}` | administrators |
 //! | `GET`/`POST /api/v1/admin/folders`, `PATCH /api/v1/admin/folders/{id}`, `POST /api/v1/admin/folders/{id}/scan` | administrators |
 //! | `GET`/`PATCH /api/v1/admin/settings` | administrators |
@@ -98,6 +99,7 @@ pub const OPENAPI_PATH: &str = "/api/v1/openapi.json";
         (name = "search", description = "One query across the library and the catalog"),
         (name = "images", description = "The stored pictures of entities"),
         (name = "playlists", description = "The caller's own playlists"),
+        (name = "radio", description = "Radio stations and Recommended Stations"),
         (name = "admin", description = "Server administration"),
         (name = "uploads", description = "Audio files sent into the caller's library"),
         (name = "events", description = "The server event stream"),
@@ -233,6 +235,9 @@ fn api_router() -> OpenApiRouter<NativeState> {
         .routes(routes!(routes::admin_index::refresh_entity))
         .routes(routes!(routes::playlists::reorder_playlist))
         .routes(routes!(routes::playlists::add_playlist_tracks))
+        .routes(routes!(routes::radio::start_radio))
+        .routes(routes!(routes::radio::next_radio_tracks))
+        .routes(routes!(routes::radio::list_radio_stations))
         .merge(
             // The upload routes alone lift axum's 2 MB multipart body limit:
             // the limit is per router and the JSON routes keep theirs.

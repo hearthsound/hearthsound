@@ -27,9 +27,9 @@ sha256 = "371fd2231577772c718994a39a18c973fbe3c842299b1c4db6b70b777949abe9"
 
 [[plugin]]
 id = "app.hearthsound.listenbrainz"
-version = "0.3.0"
-url = "https://github.com/hearthsound/plugin-listenbrainz/releases/download/v0.3.0/app.hearthsound.listenbrainz-0.3.0.hsplugin"
-sha256 = "e83bff7862aeac292733c13943dad30f2ac05108c9ca1397c3352b123b4e9aa1"
+version = "0.4.0"
+url = "https://github.com/hearthsound/plugin-listenbrainz/releases/download/v0.4.0/app.hearthsound.listenbrainz-0.4.0.hsplugin"
+sha256 = "f94b0b1348f7c1ef931e62124554ae0b4baeb321605e73679d985575724d69a5"
 
 [[plugin]]
 id = "app.hearthsound.lrclib"

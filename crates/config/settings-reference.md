@@ -107,6 +107,14 @@ Each setting is read by env > file > database > default.
 |---|---|---|---|---|
 | `privacy.now_playing_visible` | true | Whether a user's now-playing activity is visible to others | yes |
 
+## radio
+
+| Key | Default | Meaning | Constraint | User |
+|---|---|---|---|---|
+| `radio.autoplay` | false | Whether a queue that ends keeps playing with a station built from it | yes |
+| `radio.artist_spacing` | 4 | Songs that play on a radio station before the same artist comes back | 1..=10 | yes |
+| `radio.recent_days` | 30 | Days of listening the Recommended Stations shelf is built from | 1..=365 |
+
 ## search
 
 | Key | Default | Meaning | Constraint | User |

@@ -16,7 +16,7 @@ use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use axum::response::Response as HttpResponse;
 use hearthsound_acquire::orchestrator::{AcquisitionOrchestrator, AcquisitionStorage};
 use hearthsound_acquire::prefetch::PrefetchScheduler;
-use hearthsound_activity::ActivityService;
+use hearthsound_activity::{ActivityService, RadioService};
 use hearthsound_api_subsonic::{PendingSource, SubsonicState};
 use hearthsound_auth::{ApiKeys, AppPasswords, Authenticator, NewUser, Users};
 use hearthsound_catalog::{CatalogService, DiscoveryService, LinkedUserContexts};
@@ -107,6 +107,8 @@ pub struct Fixture {
     pub catalog: Arc<CatalogService>,
     /// The discovery layer the suggestion endpoints ask.
     pub discovery: Arc<DiscoveryService>,
+    /// The radio engine the similar-songs endpoints ask.
+    pub radio: Arc<RadioService>,
     /// The lyrics service the lyrics endpoints answer from.
     pub lyrics: Arc<LyricsService>,
     /// The event bus the acquisition layer publishes on.
@@ -229,6 +231,10 @@ impl Fixture {
             catalog.resolver().clone(),
         ));
         let activity = Arc::new(ActivityService::new(&database));
+        let radio = Arc::new(RadioService::new(
+            Arc::clone(&database),
+            Arc::clone(&discovery) as Arc<dyn hearthsound_activity::RadioSource>,
+        ));
         let lyrics = Arc::new(LyricsService::new(
             Arc::clone(&database),
             settings.clone(),
@@ -249,6 +255,7 @@ impl Fixture {
         // vendor endpoints report the layers this fixture enabled.
         .with_registry(Arc::clone(&registry))
         .with_discovery(Arc::clone(&discovery))
+        .with_radio(Arc::clone(&radio))
         .with_lyrics(Arc::clone(&lyrics));
         let state = match pending {
             Some(pending) => state.with_pending_source(pending),
@@ -274,6 +281,7 @@ impl Fixture {
             state,
             catalog,
             discovery,
+            radio,
             lyrics,
             events,
             roots,

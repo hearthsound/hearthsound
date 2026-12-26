@@ -1,0 +1,5 @@
+---
+source: crates/api-subsonic/tests/integration/hs_acquisitions.rs
+expression: "&xml.body"
+---
+<subsonic-response xmlns="http://subsonic.org/restapi" status="failed" version="1.16.1" type="hearthsound" serverVersion="0.6.1" openSubsonic="true"><error code="70" message="The requested data was not found."/></subsonic-response>

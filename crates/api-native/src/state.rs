@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use hearthsound_acquire::orchestrator::AcquisitionOrchestrator;
-use hearthsound_activity::{ActivityService, PlaylistSchedules};
+use hearthsound_activity::{ActivityService, PlaylistSchedules, RadioService};
 use hearthsound_auth::{
     ApiKeys, AppPasswords, Authenticator, Quotas, Sessions, SetupGate, TrustedProxies,
     UserSettings, Users,
@@ -67,6 +67,8 @@ pub struct NativeServices {
     /// The activity service: the repositories the caller's own playlists and
     /// play history are read and written through.
     pub activity: Arc<ActivityService>,
+    /// The radio engine: stations, autoplay pools and Recommended Stations.
+    pub radio: Arc<RadioService>,
     /// The storage maintainer.
     pub maintainer: Arc<StorageMaintainer>,
     /// The upload ingest.
@@ -201,6 +203,11 @@ impl NativeState {
     /// it, so a playlist edited here is the one `/rest/getPlaylist` answers.
     pub fn activity(&self) -> &ActivityService {
         &self.inner.services.activity
+    }
+
+    /// Returns the radio engine.
+    pub fn radio(&self) -> &RadioService {
+        &self.inner.services.radio
     }
 
     /// Returns the credential resolver.

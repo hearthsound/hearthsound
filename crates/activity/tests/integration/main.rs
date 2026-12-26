@@ -14,6 +14,7 @@ mod library;
 mod play_queues;
 mod playlists;
 mod plays;
+mod radio;
 mod ratings;
 mod reports;
 mod scrobbles;

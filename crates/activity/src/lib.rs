@@ -35,6 +35,11 @@
 //! with a whole page of entities at once, for the listing endpoints that report
 //! stars, ratings, and play counts.
 //!
+//! [`RadioService`] builds endless radio stations from discovery answers. A
+//! station filters dislikes, recent plays and duplicates, spaces repeated
+//! artists, persists its candidate pool in `radio_sessions` and serves tracks in
+//! batches; [`RadioService::stations`] builds the Recommended Stations shelf.
+//!
 //! A play, a now-playing report and a changed opinion are also scrobbles for the
 //! services the listener linked: [`ScrobbleOutbox`] queues one row per linked
 //! instance and [`ScrobbleDeliverer`] drains it with the service's own batching,
@@ -87,6 +92,7 @@ mod play;
 mod play_queues;
 mod playlist_schedule;
 mod playlists;
+pub mod radio;
 mod ratings;
 mod reports;
 mod scrobble;
@@ -116,6 +122,10 @@ pub use playlist_schedule::{
 pub use playlists::{
     EXPIRE_JOB_KIND, EXPIRE_SCHEDULE, ExpireJobHandler, MAX_PLAYLIST_NAME, Playlist, PlaylistEntry,
     PlaylistUpdate, Playlists, SyncedPlaylist, refresh_playlist_pin,
+};
+pub use radio::{
+    RadioError, RadioOptions, RadioSeed, RadioSeedKind, RadioService, RadioSource, RadioStart,
+    RadioStation, StationSeed,
 };
 pub use ratings::{MAX_RATING, set_rating};
 pub use reports::{

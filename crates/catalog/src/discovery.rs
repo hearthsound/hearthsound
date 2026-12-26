@@ -244,6 +244,121 @@ impl DiscoveryService {
         Ok(Vec::new())
     }
 
+    /// Lists the tracks most popular for a genre or tag.
+    ///
+    /// # Parameters
+    ///
+    /// - `genre`: the genre or tag name; folded to lowercase for the query.
+    /// - `limit`: the most suggestions.
+    ///
+    /// # Returns
+    ///
+    /// The first instance's non-empty answer, in its own order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError`] when a stored answer cannot be read.
+    pub async fn genre_top_tracks(
+        &self,
+        genre: &str,
+        limit: u32,
+    ) -> Result<Vec<SuggestedTrack>, CatalogError> {
+        let genre = genre.trim().to_lowercase();
+        for instance in self.registry.layers(Layer::Discovery) {
+            let Some(provider) = instance.discovery() else {
+                continue;
+            };
+            let key = format!("genre-top-tracks|{}|{genre}|{limit}", instance.slug());
+            if let Some(StoredAnswer::Tracks(cached)) = self.answer(instance.id(), &key).await? {
+                if !cached.is_empty() {
+                    return Ok(cached);
+                }
+                continue;
+            }
+            match provider.genre_top_tracks(None, &genre, limit).await {
+                Ok(tracks) => {
+                    self.store(instance.id(), &key, &StoredAnswer::Tracks(tracks.clone()))
+                        .await?;
+                    if !tracks.is_empty() {
+                        return Ok(tracks);
+                    }
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        %error,
+                        instance = instance.slug().as_str(),
+                        "a discovery instance could not answer a genre top-tracks query"
+                    );
+                }
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    /// Lists the artists most popular for a genre or tag.
+    ///
+    /// # Parameters
+    ///
+    /// - `genre`: the genre or tag name; folded to lowercase for the query.
+    /// - `limit`: the most suggestions.
+    ///
+    /// # Returns
+    ///
+    /// The first instance's non-empty answer, in its own order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError`] when a stored answer cannot be read.
+    pub async fn genre_top_artists(
+        &self,
+        genre: &str,
+        limit: u32,
+    ) -> Result<Vec<SuggestedArtist>, CatalogError> {
+        let genre = genre.trim().to_lowercase();
+        for instance in self.registry.layers(Layer::Discovery) {
+            let Some(provider) = instance.discovery() else {
+                continue;
+            };
+            let key = format!("genre-top-artists|{}|{genre}|{limit}", instance.slug());
+            if let Some(StoredAnswer::Artists(cached)) = self.answer(instance.id(), &key).await? {
+                if !cached.is_empty() {
+                    return Ok(cached);
+                }
+                continue;
+            }
+            match provider.genre_top_artists(None, &genre, limit).await {
+                Ok(artists) => {
+                    self.store(instance.id(), &key, &StoredAnswer::Artists(artists.clone()))
+                        .await?;
+                    if !artists.is_empty() {
+                        return Ok(artists);
+                    }
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        %error,
+                        instance = instance.slug().as_str(),
+                        "a discovery instance could not answer a genre top-artists query"
+                    );
+                }
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    /// Reports whether any discovery instance is available to answer.
+    ///
+    /// # Returns
+    ///
+    /// `true` when at least one instance in the discovery layer has a
+    /// discovery provider.
+    pub fn has_discovery(&self) -> bool {
+        self.registry
+            .layers(Layer::Discovery)
+            .into_iter()
+            .any(|instance| instance.discovery().is_some())
+    }
+
     /// Lists the generated playlists one discovery instance has for a listener.
     ///
     /// The instance is asked only when its plugin's manifest declares
@@ -325,9 +440,38 @@ impl DiscoveryService {
         limit: u32,
     ) -> Result<Vec<Option<EntityId>>, CatalogError> {
         let mut resolved = Vec::with_capacity(suggestions.len());
-        let mut connection = self.database.writer().acquire().await?;
         for suggestion in suggestions.iter().take(limit as usize) {
-            let mut row = None;
+            resolved.push(self.resolve_track(suggestion).await?);
+        }
+        Ok(resolved)
+    }
+
+    /// Resolves one suggested track into a stored row.
+    ///
+    /// A suggestion that carries an identifier resolves by it on a reader
+    /// connection; one that carries none is searched for on the catalog layer
+    /// with its title and artist, with no connection held across the network
+    /// call, and the writer is acquired only to store the matched row.
+    ///
+    /// # Parameters
+    ///
+    /// - `suggestion`: the suggestion to resolve.
+    ///
+    /// # Returns
+    ///
+    /// The track id, or `None` when nothing named it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError`] when a database read or write fails or a
+    /// catalog search fails.
+    pub async fn resolve_track(
+        &self,
+        suggestion: &SuggestedTrack,
+    ) -> Result<Option<EntityId>, CatalogError> {
+        let mut row = None;
+        {
+            let mut connection = self.database.readers().acquire().await?;
             for id in &suggestion.ids {
                 if let Some(owner) = hearthsound_library::external_ids::owner_of(
                     &mut connection,
@@ -342,38 +486,40 @@ impl DiscoveryService {
                     break;
                 }
             }
-            if row.is_none() {
-                let text = match suggestion.artists.first() {
-                    Some(artist) => format!("{artist} {}", suggestion.title),
-                    None => suggestion.title.clone(),
-                };
-                for instance in self.registry.layers(Layer::Catalog) {
-                    let Some(provider) = instance.catalog() else {
-                        continue;
-                    };
-                    let query = hearthsound_core::providers::CatalogQuery {
-                        text: text.clone(),
-                        kinds: vec![EntityKind::Track],
-                        limit: 5,
-                        offset: 0,
-                    };
-                    let results = provider.search(&query).await.map_err(|error| {
-                        CatalogError::from_provider(instance.slug().as_str(), error)
-                    })?;
-                    let Some(hit) = results.tracks.first() else {
-                        continue;
-                    };
-                    let row_id = self
-                        .resolver
-                        .track(&mut connection, instance.id(), instance.slug(), hit)
-                        .await?;
-                    row = Some(row_id);
-                    break;
-                }
-            }
-            resolved.push(row.map(|row| EntityId::from_uuid(IdPrefix::Track, row)));
         }
-        Ok(resolved)
+        if let Some(owner) = row {
+            return Ok(Some(EntityId::from_uuid(IdPrefix::Track, owner)));
+        }
+
+        let text = match suggestion.artists.first() {
+            Some(artist) => format!("{artist} {}", suggestion.title),
+            None => suggestion.title.clone(),
+        };
+        for instance in self.registry.layers(Layer::Catalog) {
+            let Some(provider) = instance.catalog() else {
+                continue;
+            };
+            let query = hearthsound_core::providers::CatalogQuery {
+                text: text.clone(),
+                kinds: vec![EntityKind::Track],
+                limit: 5,
+                offset: 0,
+            };
+            let results = provider
+                .search(&query)
+                .await
+                .map_err(|error| CatalogError::from_provider(instance.slug().as_str(), error))?;
+            let Some(hit) = results.tracks.first() else {
+                continue;
+            };
+            let mut connection = self.database.writer().acquire().await?;
+            let row_id = self
+                .resolver
+                .track(&mut connection, instance.id(), instance.slug(), hit)
+                .await?;
+            return Ok(Some(EntityId::from_uuid(IdPrefix::Track, row_id)));
+        }
+        Ok(None)
     }
 
     /// Suggests albums for a listener, resolved into rows.

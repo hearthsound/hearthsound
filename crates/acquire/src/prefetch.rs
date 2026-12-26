@@ -41,7 +41,6 @@ use hearthsound_core::{EntityId, IdPrefix, Priority};
 use uuid::Uuid;
 
 use crate::orchestrator::{AcquireOutcome, AcquireRequest, AcquisitionOrchestrator};
-use crate::repo::AcquisitionRow;
 
 /// How long a listing stays the implied queue of a user and client.
 ///
@@ -59,9 +58,6 @@ const MAX_CONTEXTS: usize = 1_024;
 
 /// The reason every prefetch acquisition is requested with.
 const PREFETCH_REASON: &str = "prefetch";
-
-/// The percentage past which an item that leaves the queue keeps downloading.
-const KEEP_PERCENT: u8 = 50;
 
 /// The `queue.prefetch` state that reports a started acquisition.
 const STARTED: &str = "started";
@@ -711,7 +707,7 @@ impl PrefetchScheduler {
             );
             return;
         }
-        if row.state.is_terminal() || self.keep(track, &row).await {
+        if row.state.is_terminal() || self.inner.orchestrator.worth_finishing(track, &row).await {
             lock(&self.inner.listings).forget(user, client, item);
             return;
         }
@@ -732,45 +728,6 @@ impl PrefetchScheduler {
                 "could not cancel a prefetch acquisition; it keeps running"
             ),
         }
-    }
-
-    /// Reports whether an acquisition that left the queue still finishes.
-    ///
-    /// # Parameters
-    ///
-    /// - `track`: the track the acquisition targets.
-    /// - `row`: the acquisition's ledger row.
-    ///
-    /// # Returns
-    ///
-    /// `true` when the track is pinned, because it is wanted regardless of the
-    /// queue, and `true` when the download is more than half done, because
-    /// finishing costs less than abandoning and acquiring again. A pin that
-    /// cannot be read keeps the acquisition, so an unreadable row never throws
-    /// away work. An item another client raised to `play` is never dropped at
-    /// all; [`AcquisitionPrefetcher::drop`] decides that before it asks.
-    async fn keep(&self, track: EntityId, row: &AcquisitionRow) -> bool {
-        match self
-            .inner
-            .orchestrator
-            .library()
-            .track_is_pinned(track)
-            .await
-        {
-            Ok(true) => return true,
-            Ok(false) => {}
-            Err(error) => {
-                tracing::warn!(
-                    track = %track,
-                    %error,
-                    "could not read a track's pins; its prefetch keeps running"
-                );
-                return true;
-            }
-        }
-        crate::download::stored_progress(row.progress.as_deref())
-            .and_then(|progress| progress.percent())
-            .is_some_and(|percent| percent > KEEP_PERCENT)
     }
 
     /// Requests the upcoming items, in order.

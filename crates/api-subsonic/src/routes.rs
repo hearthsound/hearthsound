@@ -176,6 +176,11 @@ pub fn routes() -> Router<SubsonicState> {
         "hsCancelAcquisition",
         endpoints::hs_cancel_acquisition,
     );
+    let router = register(
+        router,
+        "hsAbandonAcquisition",
+        endpoints::hs_abandon_acquisition,
+    );
     let router = register(router, "hsSetQueue", endpoints::hs_set_queue);
     let router = register(router, "hsSave", endpoints::hs_save);
     let router = register(router, "hsUnsave", endpoints::hs_unsave);

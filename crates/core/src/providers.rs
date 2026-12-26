@@ -1432,6 +1432,42 @@ pub trait DiscoveryProvider: ProviderLifecycle {
         limit: u32,
     ) -> Result<Vec<SuggestedTrack>, ProviderError>;
 
+    /// Lists the tracks most popular for a genre or tag.
+    ///
+    /// # Parameters
+    ///
+    /// - `user`: the listener, when they linked this instance.
+    /// - `genre`: the lowercase genre or tag name.
+    /// - `limit`: the maximum number of tracks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProviderError`] when the lookup failed.
+    async fn genre_top_tracks(
+        &self,
+        user: Option<&UserContext>,
+        genre: &str,
+        limit: u32,
+    ) -> Result<Vec<SuggestedTrack>, ProviderError>;
+
+    /// Lists the artists most popular for a genre or tag.
+    ///
+    /// # Parameters
+    ///
+    /// - `user`: the listener, when they linked this instance.
+    /// - `genre`: the lowercase genre or tag name.
+    /// - `limit`: the maximum number of artists.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProviderError`] when the lookup failed.
+    async fn genre_top_artists(
+        &self,
+        user: Option<&UserContext>,
+        genre: &str,
+        limit: u32,
+    ) -> Result<Vec<SuggestedArtist>, ProviderError>;
+
     /// Suggests tracks for a listener.
     ///
     /// # Parameters

@@ -97,6 +97,8 @@ pub enum IdPrefix {
     Upload,
     /// A plugin repository (`pr`).
     PluginRepository,
+    /// A radio session (`rs`).
+    RadioSession,
 }
 
 impl IdPrefix {
@@ -104,7 +106,7 @@ impl IdPrefix {
     ///
     /// The order matches the variant declaration order and is stable across
     /// releases.
-    pub const ALL: [IdPrefix; 11] = [
+    pub const ALL: [IdPrefix; 12] = [
         IdPrefix::Track,
         IdPrefix::Album,
         IdPrefix::Artist,
@@ -116,6 +118,7 @@ impl IdPrefix {
         IdPrefix::LibraryFolder,
         IdPrefix::Upload,
         IdPrefix::PluginRepository,
+        IdPrefix::RadioSession,
     ];
 
     /// Returns the two-letter prefix written into a client id.
@@ -140,6 +143,7 @@ impl IdPrefix {
             IdPrefix::LibraryFolder => "lf",
             IdPrefix::Upload => "up",
             IdPrefix::PluginRepository => "pr",
+            IdPrefix::RadioSession => "rs",
         }
     }
 
@@ -173,7 +177,8 @@ impl IdPrefix {
             | IdPrefix::AppPassword
             | IdPrefix::LibraryFolder
             | IdPrefix::Upload
-            | IdPrefix::PluginRepository => None,
+            | IdPrefix::PluginRepository
+            | IdPrefix::RadioSession => None,
         }
     }
 

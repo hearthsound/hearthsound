@@ -22,6 +22,7 @@ mod playlists;
 mod plugin_admin;
 mod prefetch;
 mod queue;
+mod radio;
 mod reload;
 mod save_folder;
 mod scope;

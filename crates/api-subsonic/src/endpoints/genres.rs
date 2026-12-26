@@ -1,24 +1,22 @@
 //! The genre and suggestion endpoints: `getGenres`, `getSongsByGenre`,
 //! `getRandomSongs`, `getTopSongs`, `getSimilarSongs`, and `getSimilarSongs2`.
 //!
-//! A suggestion answers from the discovery layer when the server has one: a
-//! track id seeds similar tracks, and an album or artist id seeds similar
-//! artists whose popular tracks are interleaved. Every suggestion is resolved to
-//! a row before it is projected, so a suggested song is served as the row it
-//! names and a song the layer suggests twice is listed once. Without a discovery
-//! layer the suggestion endpoints answer empty.
+//! A suggestion answers from the radio engine when the server has one: the id
+//! seeds a radio list through the same exclusion, spacing and discovery rules
+//! a station uses. Every track is a stored row before it is projected, so a
+//! song the list names is served as its row. Without a radio service the
+//! suggestion endpoints answer empty.
 //!
 //! `getTopSongs` reads the artist's page instead: its top tracks are the
 //! popularity the indexer stored, followed by the artist's own library tracks,
-//! so a panel does not wait for a provider.
+//! so a panel does not wait on a provider.
 
-use std::collections::HashSet;
-
-use hearthsound_core::providers::{ArtistSeed, ExternalId, ISRC, MB_RECORDING, TrackSeed};
-use hearthsound_core::{EntityId, EntityKind, IdPrefix};
+use hearthsound_activity::radio::{RadioError, RadioOptions, RadioSeed};
+use hearthsound_config::keys;
+use hearthsound_core::{EntityId, IdPrefix};
 
 use crate::auth::Call;
-use crate::endpoints::browse::{number, viewer};
+use crate::endpoints::browse::{number, record_listing, viewer};
 use crate::response::{Encoded, Response, SubsonicError};
 use crate::scope;
 use crate::value::{Array, Object};
@@ -40,8 +38,8 @@ const DEFAULT_SIMILAR_SONGS: i64 = 50;
 /// The largest number of similar songs a request may ask for.
 const MAX_SIMILAR_SONGS: i64 = 500;
 
-/// How many similar artists seed the songs of an album or artist request.
-const SIMILAR_ARTIST_SEEDS: u32 = 5;
+/// The default artist spacing when the setting cannot be read.
+const FALLBACK_ARTIST_SPACING: i64 = 4;
 
 /// Answers `getGenres`: the genres of the tracks in scope with their counts.
 ///
@@ -249,19 +247,18 @@ pub async fn get_top_songs(call: Call) -> Encoded {
         .await
 }
 
-/// Answers `getSimilarSongs` and `getSimilarSongs2` from the discovery layer.
+/// Answers `getSimilarSongs` and `getSimilarSongs2` from the radio engine.
 ///
-/// A track id seeds similar tracks. An album or artist id seeds five similar
-/// artists, asks each for its popular tracks, and interleaves the answers, which
-/// is what makes an artist's similar-songs panel a mix instead of one artist's
-/// discography; a song two of them name is listed once, at its first position.
-/// A server with no discovery instance answers an empty list rather than
-/// failing, so a client can call the endpoint unconditionally.
+/// The named id seeds a radio list through the same discovery, exclusion and
+/// artist-spacing rules a station uses. An album or playlist id excludes its
+/// own tracks; a track id starts with the seed itself. A server with no radio
+/// service, or one whose discovery finds nothing, answers an empty list rather
+/// than failing, so a client can call the endpoint unconditionally.
 ///
 /// # Parameters
 ///
-/// - `call`: the authenticated call. `id` names a track, album or artist;
-///   `count` is the number of songs (default 50, capped at 500).
+/// - `call`: the authenticated call. `id` names a track, album, artist or
+///   playlist; `count` is the number of songs (default 50, capped at 500).
 ///
 /// # Returns
 ///
@@ -271,8 +268,8 @@ pub async fn get_top_songs(call: Call) -> Encoded {
 /// # Errors
 ///
 /// Answers Subsonic error 10 when `id` is missing, error 0 when `count` is not
-/// a number, error 70 when `id` names no track, album or artist, and a generic
-/// error when a read or a discovery call fails.
+/// a number, error 70 when `id` names no radio seed, and a generic error when a
+/// read or a radio call fails.
 pub async fn get_similar_songs(call: Call) -> Encoded {
     similar_songs(&call, "similarSongs").await
 }
@@ -319,59 +316,83 @@ async fn similar_songs(call: &Call, member: &'static str) -> Encoded {
     if count == 0 {
         return empty_similar_songs(call, member).await;
     }
-    let Some(discovery) = call.state().discovery() else {
+    let Some(radio) = call.state().radio() else {
         return empty_similar_songs(call, member).await;
     };
-    let seed = match similar_seed(call, value).await {
-        Ok(Some(seed)) => seed,
+    let entity = match browse::any_entity(call.state(), value).await {
+        Ok(Some(entity)) => entity,
         Ok(None) => return call.encode(Response::failed(SubsonicError::not_found())),
         Err(error) => return call.encode(Response::failed(error)),
     };
+    let seed = match entity.kind() {
+        IdPrefix::Track => RadioSeed::Track(entity.uuid()),
+        IdPrefix::Album => RadioSeed::Album(entity.uuid()),
+        IdPrefix::Artist => RadioSeed::Artist(entity.uuid()),
+        IdPrefix::Playlist => RadioSeed::Playlist(entity.uuid()),
+        _ => return call.encode(Response::failed(SubsonicError::not_found())),
+    };
     let limit = u32::try_from(count).unwrap_or(u32::MAX);
-    let ids = match seed {
-        SimilarSeed::Track(seed) => {
-            let suggestions = match discovery.similar_tracks(&seed, limit).await {
-                Ok(suggestions) => suggestions,
-                Err(error) => return call.encode(Response::failed(catalog::failure(&error))),
-            };
-            match discovery.resolve_tracks(&suggestions, limit).await {
-                Ok(resolved) => resolved.into_iter().flatten().collect(),
-                Err(error) => return call.encode(Response::failed(catalog::failure(&error))),
-            }
+    let options = similar_options(call).await;
+    let ids = match radio
+        .preview(call.principal().user_id.uuid(), seed, limit, options)
+        .await
+    {
+        Ok(ids) => ids,
+        Err(RadioError::Empty) => return empty_similar_songs(call, member).await,
+        Err(RadioError::NotFound) => {
+            return call.encode(Response::failed(SubsonicError::not_found()));
         }
-        SimilarSeed::Artist(seed) => {
-            let seeds = match discovery.similar_artists(&seed, SIMILAR_ARTIST_SEEDS).await {
-                Ok(artists) => artists,
-                Err(error) => return call.encode(Response::failed(catalog::failure(&error))),
-            };
-            let mut lists = Vec::with_capacity(seeds.len());
-            for artist in seeds {
-                let seed = ArtistSeed {
-                    name: artist.name,
-                    ids: artist.ids,
-                };
-                let tracks = match discovery.artist_top_tracks(&seed, limit).await {
-                    Ok(tracks) => tracks,
-                    Err(error) => {
-                        return call.encode(Response::failed(catalog::failure(&error)));
-                    }
-                };
-                match discovery.resolve_tracks(&tracks, limit).await {
-                    Ok(resolved) => lists.push(resolved.into_iter().flatten().collect()),
-                    Err(error) => {
-                        return call.encode(Response::failed(catalog::failure(&error)));
-                    }
-                }
-            }
-            interleave(lists, usize::try_from(count).unwrap_or(usize::MAX))
+        Err(error) => {
+            tracing::warn!(%error, "a radio similar-songs call failed");
+            return call.encode(Response::failed(SubsonicError::generic()));
         }
     };
-    let songs = match browse::songs(call, &ids).await {
+    let entity_ids: Vec<EntityId> = ids
+        .into_iter()
+        .map(|id| EntityId::from_uuid(IdPrefix::Track, id))
+        .collect();
+    record_listing(call, entity_ids.clone());
+    let songs = match browse::songs(call, &entity_ids).await {
         Ok(songs) => songs,
         Err(error) => return call.encode(Response::failed(error)),
     };
     call.respond(Response::ok().member(member, Object::new().set("song", Array::new(songs))))
         .await
+}
+
+/// Resolves the caller's artist spacing for a similar-songs call.
+///
+/// # Parameters
+///
+/// - `call`: the authenticated call.
+///
+/// # Returns
+///
+/// The options, preferring the caller's override and falling back to the
+/// server value and then to 4.
+async fn similar_options(call: &Call) -> RadioOptions {
+    let user = call.principal().user_id.uuid();
+    let server = call
+        .state()
+        .settings_snapshot()
+        .get(keys::RADIO_ARTIST_SPACING)
+        .unwrap_or(FALLBACK_ARTIST_SPACING);
+    let spacing = match call
+        .state()
+        .user_settings()
+        .get_typed(user, keys::RADIO_ARTIST_SPACING)
+        .await
+    {
+        Ok(Some(value)) => value,
+        Ok(None) => server,
+        Err(error) => {
+            tracing::warn!(user = %user, %error, "could not read radio artist spacing; using server value");
+            server
+        }
+    };
+    RadioOptions {
+        artist_spacing: u32::try_from(spacing).unwrap_or(4).clamp(1, 10),
+    }
 }
 
 /// Answers an empty similar-songs listing.
@@ -435,198 +456,5 @@ async fn requested_artist(call: &Call) -> Result<Option<EntityId>, SubsonicError
     match browse::find_artist_by_name(call.state().database(), name).await {
         Ok(found) => Ok(found.map(|artist| artist.id)),
         Err(error) => Err(browse::failure("getTopSongs", &error)),
-    }
-}
-
-/// The seed a similar-songs request names.
-enum SimilarSeed {
-    /// A track id seeded a similar-track query.
-    Track(TrackSeed),
-    /// An album or artist id seeded a similar-artist query.
-    Artist(ArtistSeed),
-}
-
-/// Reads the seed a similar-songs request names.
-///
-/// # Parameters
-///
-/// - `call`: the authenticated call.
-/// - `value`: the `id` parameter.
-///
-/// # Returns
-///
-/// The seed, or `None` when the id names no track, album or artist.
-///
-/// # Errors
-///
-/// Answers a generic error when a read fails.
-async fn similar_seed(call: &Call, value: &str) -> Result<Option<SimilarSeed>, SubsonicError> {
-    let id = match browse::any_entity(call.state(), value).await {
-        Ok(Some(id)) => id,
-        Ok(None) => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    let database = call.state().database();
-    match id.kind() {
-        IdPrefix::Track => {
-            let Some(track) = (match browse::track_any(database, id).await {
-                Ok(track) => track,
-                Err(error) => return Err(browse::failure("getSimilarSongs", &error)),
-            }) else {
-                return Ok(None);
-            };
-            let ids = match browse::identifiers_of(database, EntityKind::Track, id.uuid()).await {
-                Ok(ids) => ids,
-                Err(error) => return Err(browse::failure("getSimilarSongs", &error)),
-            };
-            Ok(Some(SimilarSeed::Track(track_seed(&track.view, &ids))))
-        }
-        IdPrefix::Album => {
-            let Some(album) = (match browse::album_any(database, id).await {
-                Ok(album) => album,
-                Err(error) => return Err(browse::failure("getSimilarSongs", &error)),
-            }) else {
-                return Ok(None);
-            };
-            let Some(artist) = album.artists.first() else {
-                return Ok(None);
-            };
-            let ids = match browse::identifiers_of(database, EntityKind::Artist, artist.id.uuid())
-                .await
-            {
-                Ok(ids) => ids,
-                Err(error) => return Err(browse::failure("getSimilarSongs", &error)),
-            };
-            Ok(Some(SimilarSeed::Artist(ArtistSeed {
-                name: artist.name.clone(),
-                ids,
-            })))
-        }
-        IdPrefix::Artist => {
-            let Some(artist) = (match browse::artist_any(database, id).await {
-                Ok(artist) => artist,
-                Err(error) => return Err(browse::failure("getSimilarSongs", &error)),
-            }) else {
-                return Ok(None);
-            };
-            let ids = match browse::identifiers_of(database, EntityKind::Artist, id.uuid()).await {
-                Ok(ids) => ids,
-                Err(error) => return Err(browse::failure("getSimilarSongs", &error)),
-            };
-            Ok(Some(SimilarSeed::Artist(ArtistSeed {
-                name: artist.artist.name,
-                ids,
-            })))
-        }
-        _ => Ok(None),
-    }
-}
-
-/// Builds the seed a similar-track query is made with.
-///
-/// # Parameters
-///
-/// - `view`: the stored track.
-/// - `ids`: the track's stored identifiers.
-///
-/// # Returns
-///
-/// The title, the credit names in order, and the identifiers the entity states.
-fn track_seed(view: &hearthsound_library::query::TrackView, ids: &[ExternalId]) -> TrackSeed {
-    let mut artists: Vec<String> = view
-        .artists
-        .iter()
-        .map(|artist| artist.name.clone())
-        .collect();
-    if artists.is_empty() {
-        artists.extend(view.track.display_artist.clone());
-    }
-    TrackSeed {
-        title: view.track.title.clone(),
-        artists,
-        ids: canonical_seed_ids(ids),
-    }
-}
-
-/// Returns the identifiers a discovery query answers from.
-///
-/// # Parameters
-///
-/// - `ids`: the stored identifiers of a track.
-///
-/// # Returns
-///
-/// The ISRC and MusicBrainz recording identifiers, which are the ones a
-/// discovery service matches on.
-fn canonical_seed_ids(ids: &[ExternalId]) -> Vec<ExternalId> {
-    ids.iter()
-        .filter(|id| matches!(id.namespace.as_str(), ISRC | MB_RECORDING) && !id.value.is_empty())
-        .cloned()
-        .collect()
-}
-
-/// Interleaves one list of songs per artist.
-///
-/// # Parameters
-///
-/// - `lists`: the per-artist lists, in the order the artists were suggested.
-/// - `limit`: the maximum number of songs.
-///
-/// # Returns
-///
-/// The first song of every artist, then the second of every artist, and so on,
-/// up to `limit` distinct songs.
-fn interleave(lists: Vec<Vec<EntityId>>, limit: usize) -> Vec<EntityId> {
-    let mut songs = Vec::new();
-    let mut seen = HashSet::new();
-    let mut index = 0;
-    loop {
-        let mut advanced = false;
-        for list in &lists {
-            if let Some(song) = list.get(index) {
-                advanced = true;
-                if seen.insert(*song) {
-                    songs.push(*song);
-                    if songs.len() >= limit {
-                        return songs;
-                    }
-                }
-            }
-        }
-        if !advanced {
-            break;
-        }
-        index += 1;
-    }
-    songs
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Builds a track id from a fresh UUIDv7.
-    fn track() -> EntityId {
-        EntityId::new(IdPrefix::Track)
-    }
-
-    #[test]
-    fn interleaving_takes_one_song_of_each_artist_at_a_time() {
-        let first = vec![track(), track()];
-        let second = vec![track(), track()];
-        let listed = interleave(vec![first.clone(), second.clone()], 3);
-
-        assert_eq!(listed.len(), 3);
-        assert_eq!(listed[0], first[0]);
-        assert_eq!(listed[1], second[0]);
-        assert_eq!(listed[2], first[1]);
-    }
-
-    #[test]
-    fn interleaving_lists_a_song_once() {
-        let shared = track();
-        let listed = interleave(vec![vec![shared], vec![shared]], 10);
-
-        assert_eq!(listed, vec![shared]);
     }
 }

@@ -4,6 +4,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use hearthsound_config::{SettingValue, keys};
+use uuid::Uuid;
+
 use crate::common::seed::{Seeded, library};
 use crate::common::{Fixture, SNAPSHOT_FILTERS, assert_error, assert_ok, get};
 
@@ -480,20 +483,19 @@ async fn similar_songs_list_every_suggestion() {
     assert_eq!(
         song_titles(&similar.body, "similarSongs"),
         vec![
-            "Fixture Song 2".to_owned(),
-            "Fixture Song 1".to_owned(),
+            "Zero".to_owned(),
             "Fixture Song 2".to_owned(),
             "Fixture Song 1".to_owned(),
         ],
-        "the suggestions keep their order: {}",
+        "the seed starts the list and duplicates appear once: {}",
         similar.body
     );
 }
 
-/// `getSimilarSongs2` seeds similar artists from an album or artist id and
-/// interleaves their popular tracks, listing a song both artists name once.
+/// `getSimilarSongs2` seeds an artist station from its own top tracks and
+/// similar artists; the album seed uses the album's tracks as its vibe.
 #[tokio::test]
-async fn similar_songs_from_an_artist_interleave_artist_tracks() {
+async fn similar_songs_from_an_artist_include_artist_top_tracks() {
     let (fixture, seeded) = fixture().await;
     fixture
         .install_album_catalog(serde_json::json!({
@@ -655,21 +657,192 @@ async fn a_cached_discovery_answer_is_not_asked_again() {
         again.body
     );
 
-    // Another limit is another question, so it asks the instance and sees the
-    // configuration it now has.
+    // Another track seed is another question, so it asks the instance and sees
+    // the configuration it now has.
     let other = get(
         &app,
         &format!(
-            "/rest/getSimilarSongs2?id={}&apiKey={}&count=5&f=json",
-            seeded.alpha_tracks[0], fixture.api_key
+            "/rest/getSimilarSongs2?id={}&apiKey={}&f=json",
+            seeded.alpha_tracks[1], fixture.api_key
         ),
     )
     .await;
     assert_ok(&other);
     assert!(
         other.body.contains("Fixture Song 2"),
-        "a new argument asks the instance again: {}",
+        "a new seed asks the instance again: {}",
         other.body
+    );
+}
+
+/// Similar songs exclude disliked tracks and the listener's recent plays.
+#[tokio::test]
+async fn similar_songs_skip_disliked_and_recently_played() {
+    let (fixture, seeded) = fixture().await;
+    fixture
+        .install_album_catalog(serde_json::json!({
+            "searchResults": [
+                { "text": "Fixture Song 1", "track": 1 },
+                { "text": "Fixture Song 2", "track": 2 },
+            ],
+        }))
+        .await;
+    fixture
+        .install_discovery_layer(&[(
+            "scrobble",
+            serde_json::json!({
+                "similarTracks": [
+                    { "title": "Fixture Song 1", "artists": ["Fixture Artist"] },
+                    { "title": "Fixture Song 2", "artists": ["Fixture Artist"] },
+                ],
+            }),
+        )])
+        .await;
+    let app = fixture.app();
+    let first = get(
+        &app,
+        &format!(
+            "/rest/getSimilarSongs2?id={}&apiKey={}&f=json",
+            seeded.alpha_tracks[0], fixture.api_key
+        ),
+    )
+    .await;
+    assert_ok(&first);
+    let titles = song_titles(&first.body, "similarSongs2");
+    assert!(titles.contains(&"Fixture Song 1".to_owned()));
+    assert!(titles.contains(&"Fixture Song 2".to_owned()));
+
+    let mut connection = fixture.database.writer().acquire().await.unwrap();
+    let disliked: Vec<u8> =
+        sqlx::query_scalar("SELECT id FROM tracks WHERE title = 'Fixture Song 1'")
+            .fetch_one(&mut *connection)
+            .await
+            .unwrap();
+    let recent: Vec<u8> =
+        sqlx::query_scalar("SELECT id FROM tracks WHERE title = 'Fixture Song 2'")
+            .fetch_one(&mut *connection)
+            .await
+            .unwrap();
+    let user = fixture.user_id.uuid();
+    sqlx::query(
+        "INSERT INTO user_feedback (user_id, entity_kind, entity_id, value, at) \
+         VALUES (?, 'track', ?, 'dislike', 0)",
+    )
+    .bind(user.as_bytes().as_slice())
+    .bind(&disliked)
+    .execute(&mut *connection)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO plays (id, user_id, track_id, started_at, listened_ms, audio_delivered) \
+         VALUES (?, ?, ?, 1000, 180000, 1)",
+    )
+    .bind(Uuid::now_v7().as_bytes().as_slice())
+    .bind(user.as_bytes().as_slice())
+    .bind(&recent)
+    .execute(&mut *connection)
+    .await
+    .unwrap();
+    drop(connection);
+
+    let again = get(
+        &app,
+        &format!(
+            "/rest/getSimilarSongs2?id={}&apiKey={}&f=json",
+            seeded.alpha_tracks[0], fixture.api_key
+        ),
+    )
+    .await;
+    assert_ok(&again);
+    assert_eq!(
+        song_titles(&again.body, "similarSongs2"),
+        vec!["Zero".to_owned()],
+        "disliked and recently played suggestions do not return: {}",
+        again.body
+    );
+}
+
+/// Similar songs apply the caller's `radio.artist_spacing` override.
+#[tokio::test]
+async fn similar_songs_apply_artist_spacing() {
+    let (fixture, seeded) = fixture().await;
+    fixture
+        .install_album_catalog(serde_json::json!({
+            "searchResults": [
+                { "text": "Fixture Song 1", "track": 1 },
+                { "text": "Fixture Song 2", "track": 2 },
+                { "text": "Fixture Song 3", "track": 3 },
+                { "text": "Fixture Song 4", "track": 4 },
+            ],
+        }))
+        .await;
+    fixture
+        .install_discovery_layer(&[(
+            "scrobble",
+            serde_json::json!({
+                "similarTracks": [
+                    { "title": "Fixture Song 1", "artists": ["Same"] },
+                    { "title": "Fixture Song 2", "artists": ["Same"] },
+                    { "title": "Fixture Song 3", "artists": ["Bob"] },
+                    { "title": "Fixture Song 4", "artists": ["Cara"] },
+                ],
+            }),
+        )])
+        .await;
+    let app = fixture.app();
+
+    let default = get(
+        &app,
+        &format!(
+            "/rest/getSimilarSongs2?id={}&apiKey={}&f=json",
+            seeded.alpha_tracks[0], fixture.api_key
+        ),
+    )
+    .await;
+    let same_positions = |titles: &[String]| -> Vec<usize> {
+        titles
+            .iter()
+            .enumerate()
+            .filter(|(_, title)| *title == "Fixture Song 1" || *title == "Fixture Song 2")
+            .map(|(index, _)| index)
+            .collect()
+    };
+    assert_ok(&default);
+    let default_titles = song_titles(&default.body, "similarSongs2");
+    assert_eq!(default_titles[0], "Zero");
+    assert_eq!(
+        same_positions(&default_titles),
+        vec![1, 4],
+        "the default spacing puts the second same-artist song last: {}",
+        default.body
+    );
+
+    fixture
+        .state
+        .user_settings()
+        .set(
+            fixture.user_id.uuid(),
+            keys::RADIO_ARTIST_SPACING.name(),
+            SettingValue::Integer(1),
+        )
+        .await
+        .unwrap();
+    let spaced = get(
+        &app,
+        &format!(
+            "/rest/getSimilarSongs2?id={}&apiKey={}&f=json",
+            seeded.alpha_tracks[0], fixture.api_key
+        ),
+    )
+    .await;
+    assert_ok(&spaced);
+    let spaced_titles = song_titles(&spaced.body, "similarSongs2");
+    assert_eq!(spaced_titles[0], "Zero");
+    assert_eq!(
+        same_positions(&spaced_titles),
+        vec![1, 3],
+        "an override of one song lets the artist return sooner: {}",
+        spaced.body
     );
 }
 

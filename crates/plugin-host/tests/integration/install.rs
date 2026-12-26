@@ -12,9 +12,9 @@ use hearthsound_plugin_host::manifest::{ApiVersion, SUPPORTED_APIS_LIST};
 use hearthsound_plugin_host::{InstallError, PluginHost};
 use hearthsound_test_support::{
     ACQUISITION_FIXTURE, ALBUM_CATALOG, ARTWORK_FIXTURE, DISCOGRAPHY_CATALOG, HELLO_CATALOG,
-    HTTP_CATALOG, LEGACY_CATALOG, LEGACY_CATALOG_V5, LEGACY_CATALOG_V6, LYRICS_FIXTURE,
-    METADATA_FIXTURE, PROCESS_FIXTURE, SCROBBLE_FIXTURE, SPIN_CATALOG, VERIFICATION_FIXTURE,
-    fixture_plugin, workspace_root,
+    HTTP_CATALOG, LEGACY_CATALOG, LEGACY_CATALOG_V5, LEGACY_CATALOG_V6, LEGACY_CATALOG_V7,
+    LYRICS_FIXTURE, METADATA_FIXTURE, PROCESS_FIXTURE, SCROBBLE_FIXTURE, SPIN_CATALOG,
+    VERIFICATION_FIXTURE, fixture_plugin, workspace_root,
 };
 
 /// The id the hello fixture declares.
@@ -139,7 +139,7 @@ async fn a_manifest_promising_metadata_is_rejected() {
 
     match error {
         InstallError::MissingExport { interface } => {
-            assert_eq!(interface, "hearthsound:plugin/metadata@0.7.0");
+            assert_eq!(interface, "hearthsound:plugin/metadata@0.8.0");
         }
         other => panic!("unexpected error: {other}"),
     }
@@ -162,7 +162,7 @@ async fn an_account_link_export_needs_a_scrobble_or_discovery_layer() {
 
     assert!(
         matches!(error, InstallError::UndeclaredExport(ref interface)
-            if interface == "hearthsound:plugin/account-link@0.7.0"),
+            if interface == "hearthsound:plugin/account-link@0.8.0"),
         "unexpected error: {error}"
     );
 }
@@ -184,7 +184,8 @@ async fn an_unsupported_api_version_is_rejected() {
     );
     let message = error.to_string();
     assert!(
-        message.contains("hearthsound:plugin@0.7.0")
+        message.contains("hearthsound:plugin@0.8.0")
+            && message.contains("hearthsound:plugin@0.7.0")
             && message.contains("hearthsound:plugin@0.6.0")
             && message.contains("hearthsound:plugin@0.5.0")
             && message.contains("hearthsound:plugin@0.4.0"),
@@ -192,7 +193,7 @@ async fn an_unsupported_api_version_is_rejected() {
     );
     assert_eq!(
         SUPPORTED_APIS_LIST,
-        "hearthsound:plugin@0.7.0, hearthsound:plugin@0.6.0, hearthsound:plugin@0.5.0 and hearthsound:plugin@0.4.0"
+        "hearthsound:plugin@0.8.0, hearthsound:plugin@0.7.0, hearthsound:plugin@0.6.0, hearthsound:plugin@0.5.0 and hearthsound:plugin@0.4.0"
     );
 }
 
@@ -218,7 +219,7 @@ async fn every_fixture_installs_and_reports_its_own_api() {
         let installed = host.install(&fixture_plugin(fixture)).await.unwrap();
         assert_eq!(
             installed.api(),
-            ApiVersion::V0_7,
+            ApiVersion::V0_8,
             "{fixture} should be built for the newest API"
         );
     }
@@ -235,6 +236,11 @@ async fn every_fixture_installs_and_reports_its_own_api() {
         .await
         .unwrap();
     assert_eq!(legacy_v6.api(), ApiVersion::V0_6);
+    let legacy_v7 = host
+        .install(&fixture_plugin(LEGACY_CATALOG_V7))
+        .await
+        .unwrap();
+    assert_eq!(legacy_v7.api(), ApiVersion::V0_7);
 }
 
 #[tokio::test]
@@ -275,7 +281,7 @@ async fn a_manifest_older_than_its_component_is_rejected() {
             error,
             InstallError::ApiMismatch { ref declared, ref component }
                 if declared == "hearthsound:plugin@0.4.0"
-                    && component == "hearthsound:plugin@0.7.0"
+                    && component == "hearthsound:plugin@0.8.0"
         ),
         "unexpected error: {error}"
     );

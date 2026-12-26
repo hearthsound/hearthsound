@@ -8,7 +8,9 @@
 //! track by track, and every row of the answer is the acquisition the request
 //! produced, the acquisition it attached to, or the last acquisition the track
 //! has. `hsGetAcquisitions` lists the ledger - one account's own acquisitions,
-//! or every account's for an administrator - and `hsCancelAcquisition` ends one.
+//! or every account's for an administrator - `hsCancelAcquisition` ends one, and
+//! `hsAbandonAcquisition` cancels one a listener skipped away from unless it is
+//! wanted anyway.
 //!
 //! Every endpoint here belongs to the `hearthsound` vendor extension, so each one
 //! is answered only when the request carries `hearthsound=1` and answers Subsonic
@@ -52,6 +54,9 @@ const LIST_OPERATION: &str = "hsGetAcquisitions";
 
 /// The operation name a cancellation reports.
 const CANCEL_OPERATION: &str = "hsCancelAcquisition";
+
+/// The operation name an abandonment reports.
+const ABANDON_OPERATION: &str = "hsAbandonAcquisition";
 
 /// The reason an acquisition started by the vendor extension records.
 const ACQUIRE_REASON: &str = "vendor";
@@ -908,6 +913,57 @@ pub async fn hs_cancel_acquisition(call: Call) -> Encoded {
         }
         Err(error) => call.encode(Response::failed(failure(CANCEL_OPERATION, &error))),
     }
+}
+
+/// Answers `hsAbandonAcquisition`: cancels an acquisition the listener skipped
+/// away from, unless it is wanted anyway.
+///
+/// The acquisition is kept when it already ended, belongs to another account,
+/// is an album acquisition, its track is pinned, or it is past half its
+/// download. A missing or pruned row is answered with `cancelled: false`, so a
+/// client that moved on before the acquisition answered does not see an error.
+///
+/// # Parameters
+///
+/// - `call`: the authenticated call. `id` names the acquisition by its client
+///   id. The request must carry `hearthsound=1`.
+///
+/// # Returns
+///
+/// An envelope carrying `abandoned.cancelled`, or a failed envelope.
+///
+/// # Errors
+///
+/// Answers Subsonic error 70 when the request does not carry `hearthsound=1` or
+/// the id is not an acquisition id, error 10 when `id` is missing, and a generic
+/// error when the cancellation fails.
+pub async fn hs_abandon_acquisition(call: Call) -> Encoded {
+    if !call.vendor_enabled() {
+        return call.encode(Response::failed(SubsonicError::not_found()));
+    }
+    let Some(raw) = call
+        .get("id")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return call.encode(Response::failed(SubsonicError::missing_parameter("id")));
+    };
+    let Some(acquisition) = acquisition_of(raw) else {
+        return call.encode(Response::failed(SubsonicError::not_found()));
+    };
+    let Some(orchestrator) = call.state().acquisitions() else {
+        tracing::error!("the /rest surface has no acquisition layer to abandon an acquisition");
+        return call.encode(Response::failed(SubsonicError::generic()));
+    };
+    let user = call.principal().user_id.uuid();
+    let cancelled = match orchestrator.abandon(acquisition, user).await {
+        Ok(cancelled) => cancelled,
+        Err(AcquireError::UnknownAcquisition(_)) => false,
+        Err(error) => {
+            return call.encode(Response::failed(failure(ABANDON_OPERATION, &error)));
+        }
+    };
+    call.encode(Response::ok().member("abandoned", Object::new().set("cancelled", cancelled)))
 }
 
 /// Reads the `state` parameter into the ledger window it names.

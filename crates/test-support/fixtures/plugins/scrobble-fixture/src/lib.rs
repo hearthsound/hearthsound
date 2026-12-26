@@ -53,6 +53,12 @@ struct Config {
     /// The tracks `artist-top-tracks` suggests.
     #[serde(default)]
     top_tracks: Vec<ConfiguredTrack>,
+    /// The tracks `genre-top-tracks` suggests.
+    #[serde(default)]
+    genre_tracks: Vec<ConfiguredTrack>,
+    /// The artists `genre-top-artists` suggests.
+    #[serde(default)]
+    genre_artists: Vec<ConfiguredArtist>,
     /// The tracks `recommended-tracks` suggests.
     #[serde(default)]
     recommended: Vec<ConfiguredTrack>,
@@ -400,23 +406,7 @@ impl discovery::Guest for ScrobbleFixture {
                 "the fixture is configured to fail".to_owned(),
             ));
         }
-        Ok(config
-            .similar_artists
-            .into_iter()
-            .take(limit as usize)
-            .map(|artist| discovery::SuggestedArtist {
-                name: artist.name,
-                ids: artist
-                    .ids
-                    .into_iter()
-                    .map(|id| IdPair {
-                        namespace: id.namespace,
-                        value: id.value,
-                    })
-                    .collect(),
-                score: None,
-            })
-            .collect())
+        Ok(suggested_artists(config.similar_artists, limit))
     }
 
     fn artist_top_tracks(
@@ -429,6 +419,30 @@ impl discovery::Guest for ScrobbleFixture {
             return Err(ProviderError::Unavailable("the fixture is configured to fail".to_owned()));
         }
         Ok(suggested_tracks(config.top_tracks, limit))
+    }
+
+    fn genre_top_tracks(
+        _user: Option<UserContext>,
+        _genre: String,
+        limit: u32,
+    ) -> Result<Vec<discovery::SuggestedTrack>, ProviderError> {
+        let config = config()?;
+        if config.fail_discovery {
+            return Err(ProviderError::Unavailable("the fixture is configured to fail".to_owned()));
+        }
+        Ok(suggested_tracks(config.genre_tracks, limit))
+    }
+
+    fn genre_top_artists(
+        _user: Option<UserContext>,
+        _genre: String,
+        limit: u32,
+    ) -> Result<Vec<discovery::SuggestedArtist>, ProviderError> {
+        let config = config()?;
+        if config.fail_discovery {
+            return Err(ProviderError::Unauthorized("the fixture is configured to fail".to_owned()));
+        }
+        Ok(suggested_artists(config.genre_artists, limit))
     }
 
     fn recommended_tracks(
@@ -476,6 +490,34 @@ fn suggested_tracks(
             album: None,
             duration_ms: None,
             ids: Vec::new(),
+            score: None,
+        })
+        .collect()
+}
+
+/// Converts configured artists into suggestions, at most `limit` of them.
+///
+/// # Parameters
+///
+/// - `artists`: the configured artists.
+/// - `limit`: the maximum number of suggestions.
+fn suggested_artists(
+    artists: Vec<ConfiguredArtist>,
+    limit: u32,
+) -> Vec<discovery::SuggestedArtist> {
+    artists
+        .into_iter()
+        .take(limit as usize)
+        .map(|artist| discovery::SuggestedArtist {
+            name: artist.name,
+            ids: artist
+                .ids
+                .into_iter()
+                .map(|id| IdPair {
+                    namespace: id.namespace,
+                    value: id.value,
+                })
+                .collect(),
             score: None,
         })
         .collect()

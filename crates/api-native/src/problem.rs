@@ -32,6 +32,7 @@
 //! | `time-required` | 422 | a non-hourly playlist refresh needs a time |
 //! | `invalid-time` | 422 | the playlist refresh time is not a valid `HH:MM` |
 //! | `minute-not-allowed` | 422 | an hour-precision plugin takes only whole hours |
+//! | `radio-empty` | 422 | no discovery answer produced a track for the station |
 //! | `wrong-link-method` | 409 | the account is linked by the other method |
 //! | `link-failed` | 422, 502 | the service refused to link the account |
 //! | `invalid-layer` | 422 | the layer cannot take these instances |
@@ -260,6 +261,16 @@ impl Problem {
             StatusCode::BAD_REQUEST,
             "invalid-order",
             "Invalid playlist order",
+            detail,
+        )
+    }
+
+    /// No discovery answer produced a track for a radio station.
+    pub fn radio_empty(detail: impl Into<String>) -> Problem {
+        Problem::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "radio-empty",
+            "Radio empty",
             detail,
         )
     }

@@ -137,7 +137,8 @@ pub async fn entity_image(
         | IdPrefix::AppPassword
         | IdPrefix::LibraryFolder
         | IdPrefix::Upload
-        | IdPrefix::PluginRepository => return not_found(),
+        | IdPrefix::PluginRepository
+        | IdPrefix::RadioSession => return not_found(),
     };
     match image {
         Ok(Some(served)) => image_response(&headers, served),

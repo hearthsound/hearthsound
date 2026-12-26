@@ -439,6 +439,13 @@ pub mod keys {
     /// managed library instead of failing a save.
     pub const LIBRARY_SAVE_FOLDER: SettingKey<String> = SettingKey::new("library.save_folder");
 
+    /// Whether a queue that ends keeps playing with a station built from it.
+    pub const RADIO_AUTOPLAY: SettingKey<bool> = SettingKey::new("radio.autoplay");
+    /// Songs that play on a radio station before the same artist comes back.
+    pub const RADIO_ARTIST_SPACING: SettingKey<i64> = SettingKey::new("radio.artist_spacing");
+    /// Days of listening the Recommended Stations shelf is built from.
+    pub const RADIO_RECENT_DAYS: SettingKey<i64> = SettingKey::new("radio.recent_days");
+
     /// Upper bound on the total size of the cache directory, in bytes.
     pub const STORAGE_CACHE_MAX_BYTES: SettingKey<i64> = SettingKey::new("storage.cache.max_bytes");
     /// Free-space floor below which cache eviction runs, in bytes.
@@ -767,7 +774,7 @@ impl SettingsRegistry {
     ///
     /// The registry carries the built-in defaults and the constraint of each
     /// setting. Keys of features that have not landed yet (scheduled
-    /// pre-acquisition, radio) and the `tools.<name>.*` keys of tools
+    /// pre-acquisition) and the `tools.<name>.*` keys of tools
     /// no built-in feature runs are not registered.
     ///
     /// # Returns
@@ -782,7 +789,7 @@ impl SettingsRegistry {
     /// let registry = SettingsRegistry::builtin();
     /// let def = registry.def(keys::STREAM_PENDING_MODE.name()).unwrap();
     /// assert!(def.user_overridable == false);
-    /// assert_eq!(registry.def("radio.remote_ratio"), None);
+    /// assert_eq!(registry.def("preacquire.max_tracks_per_run"), None);
     /// ```
     pub fn builtin() -> SettingsRegistry {
         SettingsRegistry {
@@ -857,6 +864,24 @@ impl SettingsRegistry {
                     SettingValue::String(String::new()),
                     "Scanned folder saved music is written into; empty keeps it in the managed \
                      library",
+                ),
+                user_def(
+                    keys::RADIO_AUTOPLAY,
+                    SettingKind::Bool,
+                    SettingValue::Bool(false),
+                    "Whether a queue that ends keeps playing with a station built from it",
+                ),
+                user_def(
+                    keys::RADIO_ARTIST_SPACING,
+                    SettingKind::Integer { min: 1, max: 10 },
+                    SettingValue::Integer(4),
+                    "Songs that play on a radio station before the same artist comes back",
+                ),
+                def(
+                    keys::RADIO_RECENT_DAYS,
+                    SettingKind::Integer { min: 1, max: 365 },
+                    SettingValue::Integer(30),
+                    "Days of listening the Recommended Stations shelf is built from",
                 ),
                 unit_def(
                     keys::STORAGE_CACHE_MAX_BYTES,
@@ -2190,7 +2215,6 @@ mod tests {
         for key in [
             "acquisition.verify.fingerprint",
             "preacquire.max_tracks_per_run",
-            "radio.remote_ratio",
             "tools.ffmpeg.path",
         ] {
             assert_eq!(registry.def(key), None, "`{key}` must not be registered");

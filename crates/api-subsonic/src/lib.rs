@@ -87,7 +87,7 @@
 //! | `getAlbumInfo` | the identifiers the library holds for one album |
 //! | `getAlbumInfo2` | the same answer in the ID3 shape |
 //! | `getTopSongs` | the most played songs of one artist |
-//! | `getSimilarSongs` | similar songs from the discovery layer, resolved to rows |
+//! | `getSimilarSongs` | a radio list built from the named seed, returned as rows |
 //! | `getSimilarSongs2` | the same listing in the ID3 shape |
 //! | `download` | the stored file of one track, as an attachment |
 //! | `getUser` | one account's name, roles, and music folders |
@@ -136,6 +136,7 @@
 //! | `hsPrewarm` | resolves the fast-start video of the named tracks, so playing one starts in under a second; `scope=list` is honored only for listeners who turned list prewarming on |
 //! | `hsGetAcquisitions` | the acquisitions of the caller's account, or of every account for an administrator |
 //! | `hsCancelAcquisition` | ends one acquisition, idempotently |
+//! | `hsAbandonAcquisition` | cancels an acquisition a listener skipped away from, unless pinned, past half or another account's |
 //! | `hsSetQueue` | takes the queue a client is playing and prefetches its next items |
 //! | `hsSave` | adds the named tracks, albums and artists to the caller's personal library |
 //! | `hsUnsave` | removes the named entities from the caller's personal library |

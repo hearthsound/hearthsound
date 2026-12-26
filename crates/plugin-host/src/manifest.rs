@@ -19,7 +19,8 @@ use serde::{Deserialize, Serialize};
 /// neither version is refused with [`InstallError::UnsupportedApi`].
 ///
 /// [`InstallError::UnsupportedApi`]: crate::error::InstallError::UnsupportedApi
-pub const SUPPORTED_APIS: [&str; 4] = [
+pub const SUPPORTED_APIS: [&str; 5] = [
+    "hearthsound:plugin@0.8.0",
     "hearthsound:plugin@0.7.0",
     "hearthsound:plugin@0.6.0",
     "hearthsound:plugin@0.5.0",
@@ -30,7 +31,7 @@ pub const SUPPORTED_APIS: [&str; 4] = [
 pub const NEWEST_API: &str = SUPPORTED_APIS[0];
 
 /// The supported versions as one readable phrase, for error messages.
-pub const SUPPORTED_APIS_LIST: &str = "hearthsound:plugin@0.7.0, hearthsound:plugin@0.6.0, hearthsound:plugin@0.5.0 and hearthsound:plugin@0.4.0";
+pub const SUPPORTED_APIS_LIST: &str = "hearthsound:plugin@0.8.0, hearthsound:plugin@0.7.0, hearthsound:plugin@0.6.0, hearthsound:plugin@0.5.0 and hearthsound:plugin@0.4.0";
 
 /// One plugin API package version the host can load.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,8 +42,10 @@ pub enum ApiVersion {
     V0_5,
     /// The 0.6 minor.
     V0_6,
-    /// The current minor.
+    /// The 0.7 minor.
     V0_7,
+    /// The current minor.
+    V0_8,
 }
 
 impl ApiVersion {
@@ -53,6 +56,7 @@ impl ApiVersion {
     /// ```
     /// use hearthsound_plugin_host::manifest::ApiVersion;
     ///
+    /// assert_eq!(ApiVersion::V0_8.api(), "hearthsound:plugin@0.8.0");
     /// assert_eq!(ApiVersion::V0_7.api(), "hearthsound:plugin@0.7.0");
     /// assert_eq!(ApiVersion::V0_6.api(), "hearthsound:plugin@0.6.0");
     /// assert_eq!(ApiVersion::V0_5.api(), "hearthsound:plugin@0.5.0");
@@ -60,10 +64,11 @@ impl ApiVersion {
     /// ```
     pub const fn api(self) -> &'static str {
         match self {
-            ApiVersion::V0_4 => SUPPORTED_APIS[3],
-            ApiVersion::V0_5 => SUPPORTED_APIS[2],
-            ApiVersion::V0_6 => SUPPORTED_APIS[1],
-            ApiVersion::V0_7 => SUPPORTED_APIS[0],
+            ApiVersion::V0_4 => SUPPORTED_APIS[4],
+            ApiVersion::V0_5 => SUPPORTED_APIS[3],
+            ApiVersion::V0_6 => SUPPORTED_APIS[2],
+            ApiVersion::V0_7 => SUPPORTED_APIS[1],
+            ApiVersion::V0_8 => SUPPORTED_APIS[0],
         }
     }
 
@@ -74,6 +79,7 @@ impl ApiVersion {
     /// ```
     /// use hearthsound_plugin_host::manifest::ApiVersion;
     ///
+    /// assert_eq!(ApiVersion::V0_8.package(), "0.8.0");
     /// assert_eq!(ApiVersion::V0_7.package(), "0.7.0");
     /// assert_eq!(ApiVersion::V0_6.package(), "0.6.0");
     /// assert_eq!(ApiVersion::V0_5.package(), "0.5.0");
@@ -84,6 +90,7 @@ impl ApiVersion {
             ApiVersion::V0_5 => "0.5.0",
             ApiVersion::V0_6 => "0.6.0",
             ApiVersion::V0_7 => "0.7.0",
+            ApiVersion::V0_8 => "0.8.0",
         }
     }
 
@@ -92,7 +99,7 @@ impl ApiVersion {
     /// # Parameters
     ///
     /// - `api`: the manifest's `api` string, for example
-    ///   `hearthsound:plugin@0.7.0`.
+    ///   `hearthsound:plugin@0.8.0`.
     ///
     /// # Returns
     ///
@@ -102,9 +109,10 @@ impl ApiVersion {
             .iter()
             .position(|supported| *supported == api)
             .map(|index| match index {
-                0 => ApiVersion::V0_7,
-                1 => ApiVersion::V0_6,
-                2 => ApiVersion::V0_5,
+                0 => ApiVersion::V0_8,
+                1 => ApiVersion::V0_7,
+                2 => ApiVersion::V0_6,
+                3 => ApiVersion::V0_5,
                 _ => ApiVersion::V0_4,
             })
     }
@@ -1048,6 +1056,10 @@ mod tests {
     #[test]
     fn parses_the_api_versions_this_host_supports() {
         assert_eq!(
+            ApiVersion::parse("hearthsound:plugin@0.8.0"),
+            Some(ApiVersion::V0_8)
+        );
+        assert_eq!(
             ApiVersion::parse("hearthsound:plugin@0.7.0"),
             Some(ApiVersion::V0_7)
         );
@@ -1067,10 +1079,12 @@ mod tests {
         assert_eq!(ApiVersion::parse("hearthsound:plugin@0.2.0"), None);
         assert_eq!(ApiVersion::parse("hearthsound:plugin@0.4"), None);
         assert_eq!(ApiVersion::parse(""), None);
-        assert_eq!(ApiVersion::V0_7.api(), SUPPORTED_APIS[0]);
-        assert_eq!(ApiVersion::V0_6.api(), SUPPORTED_APIS[1]);
-        assert_eq!(ApiVersion::V0_5.api(), SUPPORTED_APIS[2]);
-        assert_eq!(ApiVersion::V0_4.api(), SUPPORTED_APIS[3]);
+        assert_eq!(ApiVersion::V0_8.api(), SUPPORTED_APIS[0]);
+        assert_eq!(ApiVersion::V0_7.api(), SUPPORTED_APIS[1]);
+        assert_eq!(ApiVersion::V0_6.api(), SUPPORTED_APIS[2]);
+        assert_eq!(ApiVersion::V0_5.api(), SUPPORTED_APIS[3]);
+        assert_eq!(ApiVersion::V0_4.api(), SUPPORTED_APIS[4]);
+        assert_eq!(ApiVersion::V0_8.package(), "0.8.0");
         assert_eq!(ApiVersion::V0_7.package(), "0.7.0");
         assert_eq!(ApiVersion::V0_6.package(), "0.6.0");
         assert_eq!(ApiVersion::V0_5.package(), "0.5.0");
@@ -1081,9 +1095,9 @@ mod tests {
     fn the_supported_versions_phrase_is_built_from_the_list() {
         assert_eq!(
             SUPPORTED_APIS_LIST,
-            "hearthsound:plugin@0.7.0, hearthsound:plugin@0.6.0, hearthsound:plugin@0.5.0 and hearthsound:plugin@0.4.0"
+            "hearthsound:plugin@0.8.0, hearthsound:plugin@0.7.0, hearthsound:plugin@0.6.0, hearthsound:plugin@0.5.0 and hearthsound:plugin@0.4.0"
         );
-        assert_eq!(NEWEST_API, "hearthsound:plugin@0.7.0");
+        assert_eq!(NEWEST_API, "hearthsound:plugin@0.8.0");
     }
 
     #[test]

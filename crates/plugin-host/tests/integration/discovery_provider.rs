@@ -25,6 +25,8 @@ const CONFIG: &str = r#"{
   ],
   "similarArtists": [{ "name": "Neighbour" }, { "name": "Second Neighbour" }],
   "topTracks": [{ "title": "Popular Song", "artists": ["Hello Artist"] }],
+  "genreTracks": [{ "title": "Genre Song", "artists": ["Hello Artist"] }],
+  "genreArtists": [{ "name": "Genre Artist" }],
   "recommended": [{ "title": "For You", "artists": ["Hello Artist"] }],
   "playlists": [
     {
@@ -135,6 +137,22 @@ async fn popular_and_recommended_tracks_come_from_the_configured_tables() {
     let recommended = provider.recommended_tracks(&listener(), 10).await.unwrap();
     assert_eq!(recommended.len(), 1);
     assert_eq!(recommended[0].title, "For You");
+}
+
+#[tokio::test]
+async fn genre_top_tracks_and_artists_answer_the_configured_tables() {
+    let (_dir, provider) = provider().await;
+
+    let tracks = provider
+        .genre_top_tracks(Some(&listener()), "rock", 10)
+        .await
+        .unwrap();
+    assert_eq!(tracks.len(), 1);
+    assert_eq!(tracks[0].title, "Genre Song");
+
+    let artists = provider.genre_top_artists(None, "rock", 10).await.unwrap();
+    assert_eq!(artists.len(), 1);
+    assert_eq!(artists[0].name, "Genre Artist");
 }
 
 #[tokio::test]

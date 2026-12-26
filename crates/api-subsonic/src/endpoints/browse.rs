@@ -674,7 +674,7 @@ impl ArtistProjections {
 ///   parameter names the client instance, the empty string when the client
 ///   named none.
 /// - `listing`: the listing's track ids in playing order.
-fn record_listing(call: &Call, listing: Vec<EntityId>) {
+pub(crate) fn record_listing(call: &Call, listing: Vec<EntityId>) {
     let Some(prefetch) = call.state().prefetch() else {
         return;
     };

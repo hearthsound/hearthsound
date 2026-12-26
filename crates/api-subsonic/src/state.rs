@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use hearthsound_acquire::orchestrator::AcquisitionOrchestrator;
 use hearthsound_acquire::prefetch::PrefetchScheduler;
-use hearthsound_activity::ActivityService;
+use hearthsound_activity::{ActivityService, RadioService};
 use hearthsound_auth::{
     Authenticator, Principal, ResolveError, Sessions, SubsonicCredentials, TrustedProxies,
     UserSettings,
@@ -77,6 +77,11 @@ struct Inner {
     /// suggestions. Without one they answer the same empty or local-only shapes
     /// a server with no discovery instance answers.
     discovery: Option<Arc<DiscoveryService>>,
+    /// The radio engine, when the composition root has one.
+    ///
+    /// `getSimilarSongs` and `getSimilarSongs2` return radio lists from it.
+    /// Without one they answer empty.
+    radio: Option<Arc<RadioService>>,
     /// The lyrics service, when the composition root has one.
     ///
     /// `getLyricsBySongId` and `getLyrics` answer from it. Without one they
@@ -116,6 +121,7 @@ impl std::fmt::Debug for Inner {
                 "discovery",
                 &self.discovery.as_ref().map(|_| "DiscoveryService"),
             )
+            .field("radio", &self.radio.as_ref().map(|_| "RadioService"))
             .field("lyrics", &self.lyrics.as_ref().map(|_| "LyricsService"))
             .finish()
     }
@@ -188,6 +194,7 @@ impl SubsonicState {
                 scanner: None,
                 jobs: None,
                 discovery: None,
+                radio: None,
                 lyrics: None,
             }),
         }
@@ -223,6 +230,7 @@ impl SubsonicState {
                 scanner: self.inner.scanner.clone(),
                 jobs: self.inner.jobs.clone(),
                 discovery: self.inner.discovery.clone(),
+                radio: self.inner.radio.clone(),
                 lyrics: self.inner.lyrics.clone(),
             }),
         }
@@ -258,6 +266,7 @@ impl SubsonicState {
                 scanner: self.inner.scanner.clone(),
                 jobs: self.inner.jobs.clone(),
                 discovery: self.inner.discovery.clone(),
+                radio: self.inner.radio.clone(),
                 lyrics: self.inner.lyrics.clone(),
             }),
         }
@@ -297,6 +306,7 @@ impl SubsonicState {
                 scanner: self.inner.scanner.clone(),
                 jobs: self.inner.jobs.clone(),
                 discovery: self.inner.discovery.clone(),
+                radio: self.inner.radio.clone(),
                 lyrics: self.inner.lyrics.clone(),
             }),
         }
@@ -335,6 +345,7 @@ impl SubsonicState {
                 scanner: self.inner.scanner.clone(),
                 jobs: self.inner.jobs.clone(),
                 discovery: self.inner.discovery.clone(),
+                radio: self.inner.radio.clone(),
                 lyrics: self.inner.lyrics.clone(),
             }),
         }
@@ -370,6 +381,7 @@ impl SubsonicState {
                 scanner: self.inner.scanner.clone(),
                 jobs: self.inner.jobs.clone(),
                 discovery: self.inner.discovery.clone(),
+                radio: self.inner.radio.clone(),
                 lyrics: self.inner.lyrics.clone(),
             }),
         }
@@ -405,6 +417,42 @@ impl SubsonicState {
                 scanner: self.inner.scanner.clone(),
                 jobs: self.inner.jobs.clone(),
                 discovery: Some(discovery),
+                radio: self.inner.radio.clone(),
+                lyrics: self.inner.lyrics.clone(),
+            }),
+        }
+    }
+
+    /// Sets the radio engine the similar-songs endpoints ask.
+    ///
+    /// # Parameters
+    ///
+    /// - `radio`: the radio service built over the same database and discovery
+    ///   layer the rest of the server uses.
+    ///
+    /// # Returns
+    ///
+    /// The state, sharing everything else with the state it was called on.
+    pub fn with_radio(self, radio: Arc<RadioService>) -> SubsonicState {
+        SubsonicState {
+            inner: Arc::new(Inner {
+                database: Arc::clone(&self.inner.database),
+                sessions: self.inner.sessions.clone(),
+                settings: self.inner.settings.clone(),
+                user_settings: self.inner.user_settings.clone(),
+                catalog: Arc::clone(&self.inner.catalog),
+                activity: Arc::clone(&self.inner.activity),
+                stream: self.inner.stream.clone(),
+                ffmpeg: Arc::clone(&self.inner.ffmpeg),
+                authenticator: Arc::clone(&self.inner.authenticator),
+                prefetch: self.inner.prefetch.clone(),
+                acquisitions: self.inner.acquisitions.clone(),
+                registry: self.inner.registry.clone(),
+                trusted_proxies: Arc::clone(&self.inner.trusted_proxies),
+                scanner: self.inner.scanner.clone(),
+                jobs: self.inner.jobs.clone(),
+                discovery: self.inner.discovery.clone(),
+                radio: Some(radio),
                 lyrics: self.inner.lyrics.clone(),
             }),
         }
@@ -439,6 +487,7 @@ impl SubsonicState {
                 scanner: self.inner.scanner.clone(),
                 jobs: self.inner.jobs.clone(),
                 discovery: self.inner.discovery.clone(),
+                radio: self.inner.radio.clone(),
                 lyrics: Some(lyrics),
             }),
         }
@@ -537,6 +586,7 @@ impl SubsonicState {
                 scanner: Some(scanner),
                 jobs: Some(jobs),
                 discovery: self.inner.discovery.clone(),
+                radio: self.inner.radio.clone(),
                 lyrics: self.inner.lyrics.clone(),
             }),
         }
@@ -581,6 +631,14 @@ impl SubsonicState {
     /// server with no discovery instance still shows what the indexer stored.
     pub fn discovery(&self) -> Option<&DiscoveryService> {
         self.inner.discovery.as_deref()
+    }
+
+    /// Returns the radio engine, when the composition root has one.
+    ///
+    /// `getSimilarSongs` and `getSimilarSongs2` return radio lists; without a
+    /// radio service they answer empty.
+    pub fn radio(&self) -> Option<&RadioService> {
+        self.inner.radio.as_deref()
     }
 
     /// Returns the lyrics service, when the composition root has one.

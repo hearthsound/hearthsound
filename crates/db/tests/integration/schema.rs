@@ -153,7 +153,14 @@ async fn activity_tables_exist_and_reject_invalid_rows() {
     let db = migrated(dir.path()).await;
     let pool = db.writer();
 
-    for table in ["bookmarks", "now_playing", "play_queues", "user_ratings"] {
+    for table in [
+        "bookmarks",
+        "now_playing",
+        "play_queues",
+        "user_ratings",
+        "radio_sessions",
+        "radio_session_tracks",
+    ] {
         let count: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?",
         )

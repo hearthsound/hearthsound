@@ -54,9 +54,9 @@ use hearthsound_acquire::prefetch::PrefetchScheduler;
 use hearthsound_activity::{
     ActivityService, DISCOVERY_SYNC_JOB_KIND, DiscoverySyncJobHandler, EXPIRE_JOB_KIND,
     EXPIRE_SCHEDULE, ExpireJobHandler, PLAYLIST_SCHEDULE_JOB_KIND, PLAYLIST_SCHEDULE_TICK,
-    PlaylistScheduleJobHandler, PlaylistSchedules, SCROBBLE_DELIVER_JOB_KIND,
-    SCROBBLE_DELIVER_SCHEDULE, ScrobbleDeliverJobHandler, ScrobbleDeliverer, ScrobbleOutbox,
-    ScrobbleTargets,
+    PlaylistScheduleJobHandler, PlaylistSchedules, RadioService, RadioSource,
+    SCROBBLE_DELIVER_JOB_KIND, SCROBBLE_DELIVER_SCHEDULE, ScrobbleDeliverJobHandler,
+    ScrobbleDeliverer, ScrobbleOutbox, ScrobbleTargets,
 };
 use hearthsound_api_native::{NativeServices, NativeState};
 use hearthsound_api_subsonic::{PendingSource, SubsonicState};
@@ -141,6 +141,8 @@ pub struct Services {
     catalog: Arc<CatalogService>,
     /// The discovery layer over the provider registry.
     discovery: Arc<DiscoveryService>,
+    /// The radio engine over the discovery layer.
+    radio: Arc<RadioService>,
     /// The lyrics service: sidecar, embedded and lyrics-layer lookups.
     lyrics: Arc<LyricsService>,
     /// The write side of the plugin instance and layer tables.
@@ -389,6 +391,10 @@ impl Services {
             Arc::clone(&database),
             Arc::new(LinkedUserContexts::new(user_configs.clone())),
             catalog.resolver().clone(),
+        ));
+        let radio = Arc::new(RadioService::new(
+            Arc::clone(&database),
+            Arc::clone(&discovery) as Arc<dyn RadioSource>,
         ));
         // The thumbs directory sits inside the artwork directory the catalog
         // layer writes its cached images to, so one storage policy covers both.
@@ -644,6 +650,7 @@ impl Services {
             registry,
             catalog,
             discovery,
+            radio,
             lyrics,
             instances,
             plugin_repository: repository.clone(),
@@ -744,6 +751,14 @@ impl Services {
     /// artists and an artist's popular tracks.
     pub fn discovery(&self) -> &Arc<DiscoveryService> {
         &self.discovery
+    }
+
+    /// Returns the radio engine.
+    ///
+    /// The native radio routes, `/rest` similar songs and the Recommended
+    /// Stations shelf read stations from it.
+    pub fn radio(&self) -> &Arc<RadioService> {
+        &self.radio
     }
 
     /// Returns the lyrics service.
@@ -951,6 +966,7 @@ impl Services {
             orchestrator: Arc::clone(&self.orchestrator),
             catalog: Arc::clone(&self.catalog),
             activity: Arc::clone(&self.activity),
+            radio: Arc::clone(&self.radio),
             maintainer: Arc::clone(&self.maintainer),
             uploads: self.uploads.clone(),
             uploads_staging: self.config.paths.uploads_staging.clone(),
@@ -1004,6 +1020,7 @@ impl Services {
         .with_trusted_proxies(self.trusted_proxies.clone())
         .with_scanner(Arc::clone(&self.scanner), Arc::clone(&self.queue))
         .with_discovery(Arc::clone(&self.discovery))
+        .with_radio(Arc::clone(&self.radio))
         .with_lyrics(Arc::clone(&self.lyrics))
     }
 

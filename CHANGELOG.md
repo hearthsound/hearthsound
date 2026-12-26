@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+Radio and autoplay keep music playing from any song, artist, album, playlist, genre or queue.
+
+### Added
+
+- Radio stations from a song, artist, album, playlist, genre or the ended queue, with a per-account `radio.artist_spacing` setting (default 4) and a new Recommended Stations shelf on Home built from recent listening (`radio.recent_days`, default 30).
+- `getSimilarSongs` and `getSimilarSongs2` now return the radio list for a track, album, artist or playlist seed.
+- Plugin API 0.8.0 with genre top tracks and genre top artists, implemented by the Last.fm and ListenBrainz plugins (update them from the official index).
+- `radio.autoplay` (default off) continues with similar songs when a queue ends.
+- Skipping away from a song whose acquisition is still running cancels that acquisition unless it is pinned, past half done or requested by another account.
+
 ## [0.6.1] - 2026-12-24
 
 Synced lyrics in the web client now glide to the playing line instead of jumping.

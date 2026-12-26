@@ -12,8 +12,10 @@
 use std::collections::HashMap;
 
 use hearthsound_acquire::orchestrator::{AcquireOutcome, AcquireRequest};
-use hearthsound_core::{Availability, EntityId, FailureReason, IdPrefix, Priority};
-use hearthsound_library::tracks;
+use hearthsound_core::{
+    AcquisitionState, Availability, EntityId, FailureReason, IdPrefix, PinReason, Priority,
+};
+use hearthsound_library::{LibraryRepository, tracks};
 
 use crate::common::seed::{Seeded, library};
 use crate::common::{Fixture, SNAPSHOT_FILTERS, assert_error, assert_ok, get};
@@ -882,6 +884,184 @@ async fn cancellations_answer_error_50_for_another_accounts_acquisition() {
     )
     .await;
     assert_error(&probe, 50);
+}
+
+#[tokio::test]
+async fn abandoning_an_unwanted_acquisition_snapshots_in_both_encodings() {
+    let (fixture, _seeded, _album, tracks) = fixture().await;
+    let app = fixture.app();
+    let first = acquire(&fixture, tracks[0]).await;
+    let first_id = EntityId::from_uuid(IdPrefix::Acquisition, first).to_string();
+
+    let json = get(
+        &app,
+        &format!(
+            "/rest/hsAbandonAcquisition?apiKey={}&hearthsound=1&f=json&id={first_id}",
+            fixture.api_key
+        ),
+    )
+    .await;
+    assert_ok(&json);
+    insta::with_settings!({filters => SNAPSHOT_FILTERS.to_vec()}, {
+        insta::assert_snapshot!("hs-abandon-cancelled-json", &json.body);
+    });
+    let row = fixture
+        .state
+        .acquisitions()
+        .unwrap()
+        .repository()
+        .get(first)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.state, AcquisitionState::Cancelled);
+
+    let second = acquire(&fixture, tracks[1]).await;
+    let second_id = EntityId::from_uuid(IdPrefix::Acquisition, second).to_string();
+    let xml = get(
+        &app,
+        &format!(
+            "/rest/hsAbandonAcquisition?apiKey={}&hearthsound=1&id={second_id}",
+            fixture.api_key
+        ),
+    )
+    .await;
+    assert_ok(&xml);
+    insta::with_settings!({filters => SNAPSHOT_FILTERS.to_vec()}, {
+        insta::assert_snapshot!("hs-abandon-cancelled-xml", &xml.body);
+    });
+}
+
+#[tokio::test]
+async fn abandoning_a_pinned_acquisition_keeps_it_in_both_encodings() {
+    let (fixture, _seeded, _album, tracks) = fixture().await;
+    let app = fixture.app();
+    let library = LibraryRepository::new(&fixture.database);
+    library
+        .add_pin_reason(tracks[0], PinReason::UserLibrary)
+        .await
+        .unwrap();
+    library
+        .add_pin_reason(tracks[1], PinReason::UserLibrary)
+        .await
+        .unwrap();
+    let first = acquire(&fixture, tracks[0]).await;
+    let first_id = EntityId::from_uuid(IdPrefix::Acquisition, first).to_string();
+    let second = acquire(&fixture, tracks[1]).await;
+    let second_id = EntityId::from_uuid(IdPrefix::Acquisition, second).to_string();
+
+    let json = get(
+        &app,
+        &format!(
+            "/rest/hsAbandonAcquisition?apiKey={}&hearthsound=1&f=json&id={first_id}",
+            fixture.api_key
+        ),
+    )
+    .await;
+    assert_ok(&json);
+    insta::with_settings!({filters => SNAPSHOT_FILTERS.to_vec()}, {
+        insta::assert_snapshot!("hs-abandon-pinned-json", &json.body);
+    });
+    let xml = get(
+        &app,
+        &format!(
+            "/rest/hsAbandonAcquisition?apiKey={}&hearthsound=1&id={second_id}",
+            fixture.api_key
+        ),
+    )
+    .await;
+    assert_ok(&xml);
+    insta::with_settings!({filters => SNAPSHOT_FILTERS.to_vec()}, {
+        insta::assert_snapshot!("hs-abandon-pinned-xml", &xml.body);
+    });
+    for id in [first, second] {
+        let row = fixture
+            .state
+            .acquisitions()
+            .unwrap()
+            .repository()
+            .get(id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(row.state, AcquisitionState::Cancelled);
+    }
+}
+
+#[tokio::test]
+async fn abandoning_another_accounts_acquisition_keeps_it_in_both_encodings() {
+    let (fixture, _seeded, _album, tracks) = fixture().await;
+    let app = fixture.app();
+    let (_, other_key) = fixture.account(&["acquire"]).await;
+    let first = acquire(&fixture, tracks[0]).await;
+    let first_id = EntityId::from_uuid(IdPrefix::Acquisition, first).to_string();
+    let second = acquire(&fixture, tracks[1]).await;
+    let second_id = EntityId::from_uuid(IdPrefix::Acquisition, second).to_string();
+
+    let json = get(
+        &app,
+        &format!(
+            "/rest/hsAbandonAcquisition?apiKey={other_key}&hearthsound=1&f=json&id={first_id}"
+        ),
+    )
+    .await;
+    assert_ok(&json);
+    insta::with_settings!({filters => SNAPSHOT_FILTERS.to_vec()}, {
+        insta::assert_snapshot!("hs-abandon-other-json", &json.body);
+    });
+    let xml = get(
+        &app,
+        &format!("/rest/hsAbandonAcquisition?apiKey={other_key}&hearthsound=1&id={second_id}"),
+    )
+    .await;
+    assert_ok(&xml);
+    insta::with_settings!({filters => SNAPSHOT_FILTERS.to_vec()}, {
+        insta::assert_snapshot!("hs-abandon-other-xml", &xml.body);
+    });
+    for id in [first, second] {
+        let row = fixture
+            .state
+            .acquisitions()
+            .unwrap()
+            .repository()
+            .get(id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(row.state, AcquisitionState::Cancelled);
+    }
+}
+
+#[tokio::test]
+async fn abandoning_without_the_vendor_flag_snapshots_error_70() {
+    let (fixture, _seeded, _album, _tracks) = fixture().await;
+    let app = fixture.app();
+    let unknown = EntityId::new(IdPrefix::Acquisition);
+
+    let json = get(
+        &app,
+        &format!(
+            "/rest/hsAbandonAcquisition?apiKey={}&f=json&id={unknown}",
+            fixture.api_key
+        ),
+    )
+    .await;
+    insta::with_settings!({filters => SNAPSHOT_FILTERS.to_vec()}, {
+        insta::assert_snapshot!("hs-abandon-vendor-gate-json", &json.body);
+    });
+    let xml = get(
+        &app,
+        &format!(
+            "/rest/hsAbandonAcquisition?apiKey={}&id={unknown}",
+            fixture.api_key
+        ),
+    )
+    .await;
+    insta::with_settings!({filters => SNAPSHOT_FILTERS.to_vec()}, {
+        insta::assert_snapshot!("hs-abandon-vendor-gate-xml", &xml.body);
+    });
+    assert_error(&json, 70);
+    assert_error(&xml, 70);
 }
 
 #[tokio::test]

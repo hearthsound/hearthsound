@@ -16,10 +16,11 @@ use crate::common::{
     Env, INSTANCE, InstanceLimits, config, drain, has_acquisition_event, has_availability_event,
     one_candidate,
 };
+use hearthsound_acquire::AcquireError;
 use hearthsound_acquire::orchestrator::{AcquireRequest, AcquisitionHandle};
 use hearthsound_acquire::repo::{self, ListFilter};
 use hearthsound_core::{
-    AcquisitionState, Availability, EntityId, FailureReason, IdPrefix, Priority,
+    AcquisitionState, Availability, EntityId, FailureReason, IdPrefix, PinReason, Priority,
 };
 use hearthsound_db::Database;
 use hearthsound_test_support::audio::{AudioFixture, AudioFormat};
@@ -41,6 +42,95 @@ async fn request(env: &Env, track: EntityId) -> AcquisitionHandle {
         .handle()
         .expect("the request must be admitted")
         .clone()
+}
+
+/// Admits one acquisition for a listener and returns its id.
+async fn request_for(env: &Env, track: EntityId, user: Uuid) -> Uuid {
+    env.orchestrator
+        .request(AcquireRequest::new(track, Priority::Play, "radio").with_requested_by(Some(user)))
+        .await
+        .unwrap()
+        .handle()
+        .expect("the request must be admitted")
+        .id
+}
+
+/// Abandon cancels only an unwanted acquisition: pinned, past half, another
+/// account's, terminal and unknown rows are kept or answered as unknown.
+#[tokio::test]
+async fn abandon_cancels_only_unwanted_acquisitions() {
+    let env = Env::normal(&[]).await;
+    let user = env.add_user().await;
+    let other = env.add_user().await;
+
+    let unwanted = env.remote_track("Unwanted", "Artist").await;
+    let unwanted_id = request_for(&env, unwanted, user).await;
+    assert!(
+        env.orchestrator.abandon(unwanted_id, user).await.unwrap(),
+        "an unpinned, barely started acquisition is cancelled"
+    );
+    assert_eq!(
+        env.acquisition(unwanted_id).await.state,
+        AcquisitionState::Cancelled
+    );
+
+    let pinned = env.remote_track("Pinned", "Artist").await;
+    env.library
+        .add_pin_reason(pinned, PinReason::UserLibrary)
+        .await
+        .unwrap();
+    let pinned_id = request_for(&env, pinned, user).await;
+    assert!(
+        !env.orchestrator.abandon(pinned_id, user).await.unwrap(),
+        "a pinned track keeps its acquisition"
+    );
+    assert_ne!(
+        env.acquisition(pinned_id).await.state,
+        AcquisitionState::Cancelled
+    );
+
+    let half = env.remote_track("Half", "Artist").await;
+    let half_id = request_for(&env, half, user).await;
+    sqlx::query("UPDATE acquisitions SET progress = ? WHERE id = ?")
+        .bind(json!({ "bytes": 600, "totalBytes": 1000 }).to_string())
+        .bind(half_id.as_bytes().as_slice())
+        .execute(env.database.writer())
+        .await
+        .unwrap();
+    assert!(
+        !env.orchestrator.abandon(half_id, user).await.unwrap(),
+        "an acquisition past half keeps running"
+    );
+    assert_ne!(
+        env.acquisition(half_id).await.state,
+        AcquisitionState::Cancelled
+    );
+
+    let foreign = env.remote_track("Foreign", "Artist").await;
+    let foreign_id = request_for(&env, foreign, other).await;
+    assert!(
+        !env.orchestrator.abandon(foreign_id, user).await.unwrap(),
+        "another account's acquisition is kept"
+    );
+    assert_ne!(
+        env.acquisition(foreign_id).await.state,
+        AcquisitionState::Cancelled
+    );
+
+    let ended = env.remote_track("Ended", "Artist").await;
+    let ended_id = request_for(&env, ended, user).await;
+    env.orchestrator
+        .repository()
+        .fail(ended_id, FailureReason::NoCandidates, None)
+        .await
+        .unwrap();
+    assert!(!env.orchestrator.abandon(ended_id, user).await.unwrap());
+
+    let unknown = Uuid::now_v7();
+    assert!(matches!(
+        env.orchestrator.abandon(unknown, user).await,
+        Err(AcquireError::UnknownAcquisition(id)) if id == unknown
+    ));
 }
 
 /// A fixture configuration whose download runs long enough to be interrupted.

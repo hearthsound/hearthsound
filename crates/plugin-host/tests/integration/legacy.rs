@@ -1,9 +1,9 @@
 //! Integration tests for plugins built for older plugin APIs.
 //!
-//! The host loads `hearthsound:plugin@0.7.0`, `0.6.0`, `0.5.0` and `0.4.0` at
-//! the same time. These tests drive each frozen path end to end: the plugin installs,
-//! the registry builds it into a catalog provider, and a search crosses the
-//! boundary through that version's adapters.
+//! The host loads `hearthsound:plugin@0.8.0`, `0.7.0`, `0.6.0`, `0.5.0` and
+//! `0.4.0` at the same time. These tests drive each frozen path end to end: the
+//! plugin installs, the registry builds it into a catalog provider, and a search
+//! crosses the boundary through that version's adapters.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -20,7 +20,7 @@ use hearthsound_plugin_host::{
     InstanceService, InstanceSpec, PluginHost, PluginRepository, PluginSource, ProviderRegistry,
 };
 use hearthsound_test_support::{
-    LEGACY_CATALOG, LEGACY_CATALOG_V5, LEGACY_CATALOG_V6, fixture_plugin,
+    LEGACY_CATALOG, LEGACY_CATALOG_V5, LEGACY_CATALOG_V6, LEGACY_CATALOG_V7, fixture_plugin,
 };
 use serde_json::json;
 
@@ -32,6 +32,9 @@ const LEGACY_V5_ID: &str = "com.example.legacy-catalog-v5";
 
 /// The id the 0.6 catalog fixture declares.
 const LEGACY_V6_ID: &str = "com.example.legacy-catalog-v6";
+
+/// The id the 0.7 catalog fixture declares.
+const LEGACY_V7_ID: &str = "com.example.legacy-catalog-v7";
 
 fn settings() -> Arc<SettingsStore> {
     Arc::new(
@@ -154,6 +157,17 @@ async fn a_v6_legacy_plugin_serves_a_catalog_search() {
         LEGACY_V6_ID,
         ApiVersion::V0_6,
         "hearthsound:plugin@0.6.0",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_v7_legacy_plugin_serves_a_catalog_search() {
+    a_legacy_plugin_serves_a_catalog_search(
+        LEGACY_CATALOG_V7,
+        LEGACY_V7_ID,
+        ApiVersion::V0_7,
+        "hearthsound:plugin@0.7.0",
     )
     .await;
 }

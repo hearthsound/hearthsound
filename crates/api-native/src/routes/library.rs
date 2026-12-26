@@ -129,7 +129,7 @@ impl QueueItemView {
     /// # Returns
     ///
     /// The view, with the duration in whole seconds.
-    fn of(item: QueueItem) -> QueueItemView {
+    pub(crate) fn of(item: QueueItem) -> QueueItemView {
         QueueItemView {
             id: item.track_id.to_string(),
             title: item.title,
